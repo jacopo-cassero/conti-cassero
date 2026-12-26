@@ -176,3 +176,6 @@ table.tt td small{display:block;color:var(--muted);font-size:.78rem;margin-top:2
 table.tt tr.sub td{color:var(--muted)}
 table.tt tfoot td{font-weight:700;border-bottom:0}
 table.tt tfoot tr.sub td{font-weight:400;padding-top:0}
+table.tt tr.tap{cursor:pointer}
+table.tt tr.tap:hover td{background:var(--sunk)}
+table.tt + table.tt{margin-top:6px}

@@ -24,6 +24,7 @@ const eur0 = v => fmtEur0.format(Math.round(n2(v)));
 const pct = v => (Math.round(v * 1000) / 10).toLocaleString('it-IT') + '%';
 const giorno = s => pd(s).toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
 const breve = s => pd(s).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' });
+const fmtData = s => pd(s).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' });
 const nomeMese = k => { const [y, m] = k.split('-'); return MESI[+m - 1] + ' ' + y; };
 const shiftMonth = (k, n) => { const [y, m] = k.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return iso(d).slice(0, 7); };
 const uuid = () => crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -31,12 +32,12 @@ let toastT = 0;
 function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2800); }
 
 /* ---------- regole di dominio ---------- */
-const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['altro', 'Altro']];
+const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['assicurazioni', 'Assicurazioni'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['altro', 'Altro']];
 const catNome = k => (CAT.find(c => c[0] === k) || CAT[CAT.length - 1])[1];
 // smistamento automatico delle spese del Diario segnate "altro"
 const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti'], [/autostr|telepass|pedagg|parchegg|park/i, 'pedaggi'], [/gasolio|diesel|benzin|carbur|eni\b|q8|ip\b|tamoil/i, 'carburante'], [/tagliand|gomm|revision|bollo|assicur|meccanic|carrozz/i, 'furgone']];
 const autoCat = m => { if (m.categoria && m.categoria !== 'altro') return m.categoria; const t = `${m.descrizione || ''} ${m.fornitore || ''}`; for (const [re, c] of REGOLE) if (re.test(t)) return c; return m.categoria || 'altro'; };
-const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1]];
+const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1], ['biennio', 'ogni 2 anni', 0.5]];
 const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
 const FASI = [['prima', 'Prima'], ['durante', 'Durante'], ['dopo', 'Dopo'], ['dettaglio', 'Dettaglio'], ['squadra', 'Squadra e furgone']];
 const STATI = [['da_usare', 'Da usare', 'warn'], ['in_lavorazione', 'In lavorazione', 'in'], ['pubblicato', 'Pubblicato', 'ok']];
@@ -220,7 +221,7 @@ function quickSpesa() {
   return `<section class="card"><h3>Nuova spesa</h3>
     ${btnScontrino('big')}
     <form id="quickSpesa" class="quick" autocomplete="off">
-      <div class="grid2">${F('Importo €', '<input name="importo" inputmode="decimal" placeholder="0,00" required>')}${F('Categoria', sel('categoria', CAT, 'materiale'))}</div>
+      <div class="grid2">${F('Importo €', '<input name="importo" inputmode="decimal" placeholder="0,00" required>')}${F('Categoria', sel('categoria', CAT, 'materiale').replace('id="f_categoria"', 'id="q_categoria"'))}</div>
       <div class="grid2">${F('Fornitore', '<input name="fornitore" placeholder="es. Würth, Eni, bar">')}${F('Data', `<input name="data" type="date" value="${TODAY}" required>`)}</div>
       <div class="row between"><button class="linkbtn" type="button" data-act="spesa">Più dettagli (cantiere, costo fisso)</button><button class="btn dark" type="submit">Aggiungi</button></div>
     </form></section>`;
@@ -252,6 +253,23 @@ function tabellaTasse(y) {
     <div class="row"><button class="btn sm" type="button" data-act="impostazioni">Impostazioni tasse</button>${c.rid35 ? '' : '<button class="btn sm" type="button" data-act="rid35">Ho la riduzione INPS del 35%</button>'}</div>
   </section>`;
 }
+function furgoneAssicurazioni(y) {
+  const fu = S.diario.furgone || {}, corrente = y === TODAY.slice(0, 4);
+  const sp = tutteSpese().filter(s => s.data.startsWith(y) && !s.fissoId);
+  const righe = VOCI_FA().map(v => { const x = fissoDiVoce(v); return { v, x, anno: x ? n2(x.importo) * freqOf(x.freq)[2] : 0, scad: x?.scadenza || v[4] }; });
+  const varie = [['Carburante', 'carburante'], ['Autostrada e parcheggi', 'pedaggi'], ['Riparazioni e altre spese furgone', 'furgone']].map(([l, k]) => [l, sum(sp.filter(s => s.categoria === k), s => s.importo)]);
+  const fis = sum(righe, r => r.anno), vari = sum(varie, r => r[1]);
+  const mancano = righe.filter(r => !r.x && r.v[0] !== 'rata').length;
+  const riga = r => `<tr class="tap" data-act="voceFA" data-arg="${r.v[0]}"><td>${esc(r.x?.nome || r.v[1])}<small>${r.x ? `${eur(r.x.importo)} ${freqOf(r.x.freq)[1]}` : r.v[0] === 'rata' ? 'solo se paghi una rata o un noleggio' : 'tocca per inserire l\'importo'}${r.scad ? ` · scade ${fmtData(r.scad)}${daysBetween(TODAY, r.scad) >= 0 && daysBetween(TODAY, r.scad) <= 30 ? ' <b class="neg">tra ' + daysBetween(TODAY, r.scad) + ' giorni</b>' : ''}` : ''}</small></td><td class="num">${r.x ? eur0(r.anno) : '<span class="chip warn">inserisci</span>'}</td></tr>`;
+  return `<section class="card"><div class="row between"><h3>Furgone e assicurazioni</h3>${fu.targa ? `<span class="chip">${esc((fu.modello || '').toLowerCase().replace(/(^|\s)\S/g, c => c.toUpperCase()))} ${esc(fu.targa)}</span>` : ''}</div>
+    <table class="tt"><thead><tr><th>Costi fissi</th><th>All'anno</th></tr></thead><tbody>${righe.map(riga).join('')}</tbody>
+    <tfoot><tr><td>Totale fissi</td><td class="num">${eur0(fis)}</td></tr></tfoot></table>
+    <table class="tt"><thead><tr><th>Spese del furgone ${esc(y)}${corrente ? ' finora' : ''}</th><th>Totale</th></tr></thead><tbody>
+    ${varie.map(([l, v]) => `<tr><td>${esc(l)}</td><td class="num">${eur0(v)}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>Totale spese</td><td class="num">${eur0(vari)}</td></tr><tr><td>Furgone e assicurazioni ${esc(y)}</td><td class="num">${eur0(fis + vari)}</td></tr></tfoot></table>
+    ${mancano ? `<div class="small muted">Mancano ${mancano} importi: inseriscili una volta e finiscono anche nei costi fissi e nel costo di ogni giornata.</div>` : ''}
+  </section>`;
+}
 function vistaHome() {
   const y = UI.anno, g = graficoAnno(y), saldo = g.te - g.tu;
   return `
@@ -261,7 +279,8 @@ function vistaHome() {
     ${g.svg}
     <div class="legend row"><div><s style="background:var(--c5)"></s><span>Entrate (lavori incassati)</span></div><div><s style="background:var(--c2)"></s><span>Uscite (spese registrate)</span></div></div>
   </section>
-  ${tabellaTasse(y)}`;
+  ${tabellaTasse(y)}
+  ${furgoneAssicurazioni(y)}`;
 }
 
 /* ---------- Giornata ---------- */
@@ -390,9 +409,19 @@ function formSmista(id) {
 }
 
 /* ---------- Costi fissi ---------- */
+// voci fisse del furgone e delle assicurazioni: si riconoscono dal campo «voce» (o dal nome, se inserite a mano)
+const VOCI_FA = () => { const f = S.diario.furgone || {}; return [
+  ['rca', 'Assicurazione furgone (RCA)', 'anno', 'furgone', f.assicurazione || '', /assicuraz.*(furgon|rca)|\brca\b/i],
+  ['bollo', 'Bollo furgone', 'anno', 'furgone', f.bollo || '', /bollo/i],
+  ['revisione', 'Revisione furgone', 'biennio', 'furgone', f.revisione || '', /revision/i],
+  ['tagliando', 'Tagliando e manutenzione', 'anno', 'furgone', f.tagliando || '', /tagliand|manutenz/i],
+  ['rata', 'Rata o noleggio furgone', 'mese', 'furgone', '', /rata|noleggio|leasing/i],
+  ['rct', 'Assicurazione RCT/RCO', 'anno', 'assicurazioni', '', /\brct\b|\brco\b|responsabilit/i],
+]; };
+const fissoDiVoce = v => S.conti.fissi.find(x => x.voce === v[0]) || S.conti.fissi.find(x => !x.voce && v[5].test(x.nome || ''));
 function suggerimentiFissi() {
   const f = S.diario.furgone || {}, nomi = new Set(S.conti.fissi.map(x => x.nome.toLowerCase()));
-  return [['Assicurazione furgone', 'anno', 'furgone', f.assicurazione], ['Bollo furgone', 'anno', 'furgone', f.bollo], ['Tagliando furgone', 'anno', 'furgone', ''], ['Telefono', 'mese', 'telefono', ''], ['Commercialista', 'anno', 'commercialista', ''], ['Conto corrente', 'mese', 'commercialista', ''], ['Abbonamenti e software', 'mese', 'telefono', ''], ['Rata furgone', 'mese', 'furgone', '']].filter(s => !nomi.has(s[0].toLowerCase()));
+  return [...VOCI_FA().filter(v => !fissoDiVoce(v)).map(v => [v[1], v[2], v[3], v[4], v[0]]), ['Telefono', 'mese', 'telefono', ''], ['Commercialista', 'anno', 'commercialista', ''], ['Conto corrente', 'mese', 'commercialista', ''], ['Abbonamenti e software', 'mese', 'telefono', '']].filter(s => !nomi.has(s[0].toLowerCase()));
 }
 function vistaFissi() {
   const c = CFG(), an = fissiAnnui(), inpsF = tasse(0).fissi;
@@ -421,7 +450,7 @@ function formFisso(id, preset) {
     <div class="grid2">${F('Categoria', sel('categoria', CAT, f.categoria))}${F('Prossima scadenza', inp('scadenza', f.scadenza, 'type="date"'))}</div>`,
     `${x ? '<button class="btn bad" type="button" data-act="delFisso" data-id="' + esc(x.id) + '">Elimina</button>' : ''}<button class="btn dark" type="submit">Salva</button>`,
     async fd => {
-      const d = { nome: String(fd.get('nome') || '').trim(), importo: n2(fd.get('importo')), freq: fd.get('freq'), categoria: fd.get('categoria'), scadenza: fd.get('scadenza') || '' };
+      const d = { ...(x ? stripId(x) : {}), voce: f.voce || '', nome: String(fd.get('nome') || '').trim(), importo: n2(fd.get('importo')), freq: fd.get('freq'), categoria: fd.get('categoria'), scadenza: fd.get('scadenza') || '' };
       if (!d.nome || !d.importo) { toast('Scrivi nome e importo'); return false; }
       await salva('fissi', x?.id, d); toast('Costo fisso salvato');
     });
@@ -641,7 +670,8 @@ document.addEventListener('click', async e => {
     case 'delSpesa': { const f = S.conti.spese.find(x => x.id === id)?.foto; if (await elimina('spese', id)) { if (f) sb.storage.from('social').remove([f]); closeSheet(); toast('Spesa eliminata'); } break; }
     case 'fotoScontrino': { e.preventDefault(); const im = b.querySelector('img'); if (im?.src) window.open(im.src, '_blank'); break; }
     case 'fisso': formFisso(id); break;
-    case 'fissoSug': { const s = suggerimentiFissi()[+arg]; if (s) formFisso(null, { nome: s[0], freq: s[1], categoria: s[2], scadenza: s[3] || '' }); break; }
+    case 'fissoSug': { const s = suggerimentiFissi()[+arg]; if (s) formFisso(null, { nome: s[0], freq: s[1], categoria: s[2], scadenza: s[3] || '', voce: s[4] || '' }); break; }
+    case 'voceFA': { const v = VOCI_FA().find(v => v[0] === arg), x = v && fissoDiVoce(v); if (x) formFisso(x.id); else if (v) formFisso(null, { nome: v[1], freq: v[2], categoria: v[3], scadenza: v[4], voce: v[0] }); break; }
     case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
     case 'impostazioni': formImpostazioni(); break;
     case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0 }); closeSheet(); toast('Valori di partenza ripristinati'); break;
