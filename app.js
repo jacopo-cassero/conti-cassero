@@ -1,0 +1,579 @@
+// Conti Cassero: spese, costi fissi, tasse del forfettario, costo della giornata, foto e video per i social.
+// Legge i dati del Diario di Posa (tabella records) senza mai modificarli; scrive solo in conti_records e nel bucket "social".
+
+const CFGC = window.CONTI_CONFIG || {};
+const sb = window.supabase.createClient(CFGC.supabaseUrl, CFGC.supabaseAnonKey);
+
+/* ---------- utilità ---------- */
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const n2 = v => { const x = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(',', '.')); return Number.isFinite(x) ? x : 0; };
+const sum = (a, f) => a.reduce((t, x) => t + n2(f(x)), 0);
+const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const pd = s => { const [y, m, d] = String(s).split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1); };
+const TODAY = iso(new Date());
+const addDays = (s, n) => { const d = pd(s); d.setDate(d.getDate() + n); return iso(d); };
+const daysBetween = (a, b) => Math.round((pd(b) - pd(a)) / 864e5);
+const MESI = ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'];
+const fmtEur = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' });
+const fmtEur0 = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+const eur = v => fmtEur.format(n2(v));
+const eur0 = v => fmtEur0.format(Math.round(n2(v)));
+const pct = v => (Math.round(v * 1000) / 10).toLocaleString('it-IT') + '%';
+const giorno = s => pd(s).toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
+const breve = s => pd(s).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' });
+const nomeMese = k => { const [y, m] = k.split('-'); return MESI[+m - 1] + ' ' + y; };
+const shiftMonth = (k, n) => { const [y, m] = k.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return iso(d).slice(0, 7); };
+const uuid = () => crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+let toastT = 0;
+function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2800); }
+
+/* ---------- regole di dominio ---------- */
+const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['altro', 'Altro']];
+const catNome = k => (CAT.find(c => c[0] === k) || CAT[CAT.length - 1])[1];
+// smistamento automatico delle spese del Diario segnate "altro"
+const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti'], [/autostr|telepass|pedagg|parchegg|park/i, 'pedaggi'], [/gasolio|diesel|benzin|carbur|eni\b|q8|ip\b|tamoil/i, 'carburante'], [/tagliand|gomm|revision|bollo|assicur|meccanic|carrozz/i, 'furgone']];
+const autoCat = m => { if (m.categoria && m.categoria !== 'altro') return m.categoria; const t = `${m.descrizione || ''} ${m.fornitore || ''}`; for (const [re, c] of REGOLE) if (re.test(t)) return c; return m.categoria || 'altro'; };
+const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1]];
+const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
+const FASI = [['prima', 'Prima'], ['durante', 'Durante'], ['dopo', 'Dopo'], ['dettaglio', 'Dettaglio'], ['squadra', 'Squadra e furgone']];
+const STATI = [['da_usare', 'Da usare', 'warn'], ['in_lavorazione', 'In lavorazione', 'in'], ['pubblicato', 'Pubblicato', 'ok']];
+const statoOf = k => STATI.find(s => s[0] === k) || STATI[0];
+// valori INPS artigiani 2025: vanno aggiornati con quelli dell'anno dal commercialista
+const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true };
+const MAX_FILE = 50 * 1024 * 1024;
+
+/* ---------- stato ---------- */
+const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {} }, conti: { spese: [], fissi: [], smista: {}, media: [], cfg: {} } };
+const UI = { tab: 'giornata', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', soc: 'tutti', caricati: false, carico: '' };
+const CFG = () => ({ ...CFG0, ...S.conti.cfg });
+
+const fatturato = x => n2(x.importoCons != null ? x.importoCons : x.importo != null ? x.importo : x.costo);
+function lavoriTutti() {
+  const L = S.diario.lavori.map(x => ({ key: 'lavori:' + x.id, data: x.data, fine: x.dataFine && x.dataFine > x.data ? x.dataFine : x.data, nome: x.cliente || '', descr: String(x.installato || x.riferimento || x.note || ''), imp: fatturato(x), amm: x.amm || 'da_cons', all: x.allegati || [] }));
+  const I = S.diario.interventi.filter(i => i.stato !== 'annullato').map(x => { const d = x.dataProg || x.data; return { key: 'interventi:' + x.id, data: d, fine: d, nome: x.cliente || '', descr: String(x.descrizione || ''), imp: fatturato(x), amm: x.amm || 'da_cons', all: x.allegati || [] }; });
+  return [...L, ...I].filter(x => x.data).sort((a, b) => b.data.localeCompare(a.data));
+}
+const durata = l => Math.max(1, daysBetween(l.data, l.fine) + 1);
+const lavoroDi = key => lavoriTutti().find(l => l.key === key);
+const lavoroNome = l => l ? `${breve(l.data)} · ${l.nome}${l.descr ? ' · ' + l.descr.slice(0, 40) : ''}` : '';
+
+function tutteSpese() {
+  const a = S.conti.spese.map(x => ({ ...x, importo: n2(x.importo), fonte: 'conti' }));
+  const b = S.diario.movimenti.filter(m => m.tipo !== 'entrata').map(m => {
+    const o = S.conti.smista[m.id] || {};
+    return { id: m.id, data: m.data, importo: n2(m.importo), categoria: o.categoria || autoCat(m), descrizione: m.descrizione || (m.righe?.length ? m.righe.length + ' articoli' : ''), fornitore: m.fornitore || '', lavoroId: o.lavoroId || '', fissoId: o.fissoId || '', fonte: 'diario' };
+  });
+  return [...a, ...b].filter(x => x.data).sort((x, y) => y.data.localeCompare(x.data));
+}
+const variabili = arr => arr.filter(s => !s.fissoId);
+
+function incassato(da, a) {
+  const L = lavoriTutti().filter(l => l.amm === 'pag' && l.data >= da && l.data <= a);
+  const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && m.data >= da && m.data <= a);
+  return sum(L, l => l.imp) + sum(E, m => m.importo);
+}
+
+// tasse del forfettario su un incassato annuo
+function tasse(inc) {
+  const c = CFG(), r = c.rid35 ? 0.65 : 1;
+  const red = inc * c.coeff / 100;
+  const fissi = c.inpsFissi * r;
+  const inps = fissi + Math.max(0, red - c.minimale) * c.inpsAliq / 100 * r;
+  const imponibile = Math.max(0, red - inps);
+  const imposta = imponibile * c.aliquota / 100;
+  return { red, fissi, inps, inpsVar: inps - fissi, imponibile, imposta, tot: inps + imposta };
+}
+const tVar = inc => { const t = tasse(inc); return t.imposta + t.inpsVar; };
+// quanto se ne va in tasse e INPS (esclusi i contributi fissi) per ogni euro in più, a partire da un incassato già fatto
+const marginale = base => { const c = CFG(); const t0 = tVar(base); return Math.max(0, (tVar(base + 1000) - t0) / 1000) || c.coeff / 100 * c.aliquota / 100; };
+const fissiAnnui = () => sum(S.conti.fissi, f => n2(f.importo) * freqOf(f.freq)[2]) + (CFG().inpsNeiFissi ? tasse(0).fissi : 0);
+const fissoGiorno = () => fissiAnnui() / Math.max(1, n2(CFG().giorni));
+
+/* ---------- dati ---------- */
+async function trovaOwner() {
+  S.owner = S.uid;
+  const { data } = await sb.from('membri').select('titolare,ruolo,stato').eq('user_id', S.uid).maybeSingle();
+  if (data && data.ruolo === 'titolare' && data.stato === 'attivo' && data.titolare) S.owner = data.titolare;
+}
+async function tutteLeRighe(q) {
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await q().range(from, from + 999);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < 1000) break;
+  }
+  return rows;
+}
+async function carica() {
+  setSync('Aggiorno…');
+  try {
+    const [dia, con] = await Promise.all([
+      tutteLeRighe(() => sb.from('records').select('kind,id,data').eq('user_id', S.owner).eq('deleted', false).in('kind', ['lavori', 'interventi', 'movimenti', 'cfg'])),
+      tutteLeRighe(() => sb.from('conti_records').select('kind,id,data').eq('user_id', S.owner).eq('deleted', false)),
+    ]);
+    const D = { lavori: [], interventi: [], movimenti: [], furgone: {} };
+    for (const r of dia) { if (r.kind === 'cfg') { if (r.id === 'furgone') D.furgone = r.data || {}; } else D[r.kind].push({ id: r.id, ...r.data }); }
+    const K = { spese: [], fissi: [], smista: {}, media: [], cfg: {} };
+    for (const r of con) {
+      if (r.kind === 'cfg') K.cfg = r.data || {};
+      else if (r.kind === 'smista') K.smista[r.id] = r.data || {};
+      else if (K[r.kind]) K[r.kind].push({ id: r.id, ...r.data });
+    }
+    S.diario = D; S.conti = K; UI.caricati = true;
+    setSync('');
+  } catch (e) { console.warn(e); setSync('Non collegato'); toast('Non riesco a leggere i dati. Controlla la connessione.'); }
+  render();
+}
+async function salva(kind, id, data) {
+  id = id || uuid();
+  const { error } = await sb.from('conti_records').upsert({ user_id: S.owner, kind, id, data, deleted: false, updated_at: new Date().toISOString() });
+  if (error) { console.warn(error); toast('Salvataggio non riuscito'); return null; }
+  if (kind === 'cfg') S.conti.cfg = data;
+  else if (kind === 'smista') S.conti.smista[id] = data;
+  else { const a = S.conti[kind], i = a.findIndex(x => x.id === id); const v = { id, ...data }; if (i >= 0) a[i] = v; else a.push(v); }
+  render();
+  return id;
+}
+async function elimina(kind, id) {
+  const { error } = await sb.from('conti_records').update({ deleted: true, updated_at: new Date().toISOString() }).match({ user_id: S.owner, kind, id });
+  if (error) { toast('Eliminazione non riuscita'); return false; }
+  if (kind === 'smista') delete S.conti.smista[id]; else S.conti[kind] = S.conti[kind].filter(x => x.id !== id);
+  render();
+  return true;
+}
+const stripId = ({ id, fonte, ...r }) => r;
+
+// link firmati per le anteprime, chiesti a gruppi e tenuti per un'ora
+const URLS = new Map();
+async function riempiAnteprime() {
+  const els = [...document.querySelectorAll('[data-src-path]')];
+  const per = new Map();
+  for (const el of els) {
+    const k = el.dataset.srcBucket + '|' + el.dataset.srcPath, c = URLS.get(k);
+    if (c && c.exp > Date.now()) { el.src = c.url; continue; }
+    if (!per.has(el.dataset.srcBucket)) per.set(el.dataset.srcBucket, new Set());
+    per.get(el.dataset.srcBucket).add(el.dataset.srcPath);
+  }
+  for (const [bucket, paths] of per) {
+    const { data, error } = await sb.storage.from(bucket).createSignedUrls([...paths], 3600);
+    if (error || !data) continue;
+    for (const d of data) if (d.signedUrl) URLS.set(bucket + '|' + d.path, { url: d.signedUrl, exp: Date.now() + 3500e3 });
+  }
+  for (const el of els) { const c = URLS.get(el.dataset.srcBucket + '|' + el.dataset.srcPath); if (c && el.src !== c.url) el.src = c.url; }
+}
+
+/* ---------- interfaccia comune ---------- */
+const ICON = {
+  giornata: '<path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4M9 15h2"/>',
+  spese: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6M9 16h3"/>',
+  fissi: '<path d="M12 3v18M7 7h7.5a3 3 0 0 1 0 6H9.5a3 3 0 0 0 0 6H17"/>',
+  cassa: '<path d="M3 7h18v12H3zM3 11h18M7 15h3"/>',
+  social: '<path d="M4 6h3l2-2h6l2 2h3v13H4zM12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z"/>',
+};
+const TABS = [['giornata', 'Giornata'], ['spese', 'Spese'], ['fissi', 'Costi fissi'], ['cassa', 'Cassa e tasse'], ['social', 'Social']];
+function setSync(t) { $('#sync').textContent = t; }
+const F = (label, inner) => `<label class="f"><span>${label}</span>${inner}</label>`;
+const inp = (name, value, extra = '') => `<input name="${name}" id="f_${name}" value="${esc(value)}" ${extra}>`;
+const sel = (name, opts, v) => `<select name="${name}" id="f_${name}">${opts.map(([k, l]) => `<option value="${esc(k)}"${String(k) === String(v ?? '') ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+function opzioniLavori(intorno) {
+  const L = lavoriTutti().filter(l => !intorno || Math.abs(daysBetween(intorno, l.data)) <= 120);
+  return [['', '— nessun cantiere —'], ...L.map(l => [l.key, lavoroNome(l)])];
+}
+const nav = (act, label) => `<div class="nav"><button type="button" data-act="${act}" data-arg="-1" aria-label="Precedente">‹</button><b>${esc(label)}</b><button type="button" data-act="${act}" data-arg="1" aria-label="Successivo">›</button></div>`;
+const seg = (act, cur, opts) => `<div class="seg" role="group">${opts.map(([k, l]) => `<button type="button" data-act="${act}" data-arg="${k}" aria-pressed="${k === cur}">${esc(l)}</button>`).join('')}</div>`;
+
+let sheetSubmit = null;
+function openSheet(title, body, foot, onSubmit) {
+  $('#sheetTitle').textContent = title;
+  $('#sheetBody').innerHTML = body;
+  $('#sheetFoot').innerHTML = foot;
+  sheetSubmit = onSubmit;
+  const d = $('#sheet'); if (!d.open) d.showModal();
+  riempiAnteprime();
+}
+const closeSheet = () => { const d = $('#sheet'); if (d.open) d.close(); sheetSubmit = null; };
+$('#sheetForm').addEventListener('submit', async e => { e.preventDefault(); if (sheetSubmit) { const ok = await sheetSubmit(new FormData(e.target), e.submitter); if (ok !== false) closeSheet(); } });
+
+/* ---------- Giornata ---------- */
+function vistaGiornata() {
+  const d = UI.day, fg = fissoGiorno();
+  const L = lavoriTutti().filter(l => l.data <= d && l.fine >= d);
+  const ricavi = sum(L, l => l.imp / durata(l));
+  const sp = variabili(tutteSpese().filter(s => s.data === d));
+  const spese = sum(sp, s => s.importo);
+  const m = marginale(incassato(d.slice(0, 4) + '-01-01', d));
+  const tx = ricavi * m;
+  const lavora = L.length > 0;
+  const margine = ricavi - spese - tx - (lavora ? fg : 0);
+  const pari = fg / Math.max(0.05, 1 - m);
+  return `
+  ${nav('day', d === TODAY ? 'Oggi, ' + giorno(d) : giorno(d))}
+  <div class="hero">
+    <div class="lbl">${lavora ? 'Quanto ti resta da questa giornata' : 'Giornata senza lavori in calendario'}</div>
+    <div class="big num ${lavora ? (margine < 0 ? 'neg' : 'pos') : ''}">${lavora ? eur0(margine) : eur0(-fg)}</div>
+    <div class="kpis">
+      <div class="kpi"><b>${eur0(ricavi)}</b><span>Lavoro della giornata</span></div>
+      <div class="kpi"><b>${eur0(spese)}</b><span>Spese del giorno</span></div>
+      <div class="kpi"><b>${eur0(fg)}</b><span>Quota costi fissi</span></div>
+      <div class="kpi"><b>${eur0(tx)}</b><span>Tasse e INPS (${pct(m)})</span></div>
+    </div>
+  </div>
+  ${!lavora ? `<div class="notice">Anche senza lavori la giornata costa <b>${eur0(fg)}</b> di costi fissi${spese ? ` più ${eur0(spese)} di spese` : ''}.</div>` : ''}
+  <section class="card">
+    <div class="row between"><h3>Lavori</h3><span class="small muted">dal Diario di Posa</span></div>
+    <div class="list">${L.map(l => `<div class="item"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v">${eur(l.imp / durata(l))}</span><span class="s">${esc(l.descr.slice(0, 80))}${durata(l) > 1 ? ` · ${durata(l)} giorni, ${eur0(l.imp)} in tutto` : ''}</span></div>`).join('') || '<div class="small muted">Nessun lavoro in questa data.</div>'}</div>
+  </section>
+  <section class="card">
+    <div class="row between"><h3>Spese del giorno</h3><button class="btn sm tape" type="button" data-act="spesa" data-arg="${d}">+ Spesa</button></div>
+    <div class="list">${sp.map(rigaSpesa).join('') || '<div class="small muted">Nessuna spesa registrata.</div>'}</div>
+  </section>
+  <section class="card">
+    <h3>Per andare in pari</h3>
+    <div class="kpis light">
+      <div class="kpi"><b>${eur0(fg)}</b><span>Costi fissi per giorno lavorato</span></div>
+      <div class="kpi"><b>${eur0(pari)}</b><span>Incasso minimo al giorno</span></div>
+    </div>
+    <div class="small muted">Costi fissi di ${eur0(fissiAnnui())} all'anno divisi per ${n2(CFG().giorni)} giorni lavorativi. L'incasso minimo tiene conto delle tasse. Le spese del giorno (materiale, carburante, pranzo) vanno sopra.</div>
+  </section>
+  ${vistaCantieri()}`;
+}
+function contoCantiere(l) {
+  const sp = sum(variabili(tutteSpese().filter(s => s.lavoroId === l.key)), s => s.importo);
+  const gg = durata(l), fis = gg * fissoGiorno(), tx = l.imp * marginale(incassato(l.data.slice(0, 4) + '-01-01', l.data));
+  return { sp, gg, fis, tx, mar: l.imp - sp - fis - tx };
+}
+function vistaCantieri() {
+  const L = lavoriTutti().filter(l => l.data <= TODAY && l.imp > 0).slice(0, 12);
+  if (!L.length) return '';
+  return `<section class="card"><div class="row between"><h3>Ultimi cantieri</h3><span class="small muted">margine dopo spese, fissi e tasse</span></div>
+  <div class="list">${L.map(l => { const c = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · ${c.gg} ${c.gg > 1 ? 'giorni' : 'giorno'}${c.sp ? ' · spese ' + eur0(c.sp) : ''}</span></button>`; }).join('')}</div></section>`;
+}
+function apriCantiere(key) {
+  const l = lavoroDi(key); if (!l) return;
+  const c = contoCantiere(l), sp = tutteSpese().filter(s => s.lavoroId === key);
+  const righe = [['Importo del lavoro', l.imp], ['Spese collegate', -c.sp], [`Costi fissi (${c.gg} × ${eur0(fissoGiorno())})`, -c.fis], ['Tasse e INPS stimate', -c.tx]];
+  openSheet(l.nome || 'Cantiere', `
+    <div class="small muted">${esc(giorno(l.data))}${c.gg > 1 ? ' → ' + esc(giorno(l.fine)) : ''}<br>${esc(l.descr)}</div>
+    <div class="list">${righe.map(([t, v]) => `<div class="item"><span class="t">${esc(t)}</span><span class="v">${eur(v)}</span></div>`).join('')}
+      <div class="item"><span class="t">Ti resta</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}"><b>${eur(c.mar)}</b></span></div></div>
+    <h3>Spese collegate</h3>
+    <div class="list">${sp.map(rigaSpesa).join('') || '<div class="small muted">Nessuna spesa collegata. Quando registri una spesa, scegli questo cantiere.</div>'}</div>`,
+    `<button class="btn tape" type="button" data-act="spesaCantiere" data-arg="${esc(key)}">+ Spesa per questo cantiere</button>`, null);
+}
+
+/* ---------- Spese ---------- */
+function rigaSpesa(s) {
+  const l = s.lavoroId ? lavoroDi(s.lavoroId) : null;
+  return `<button class="item" type="button" data-act="${s.fonte === 'diario' ? 'smista' : 'spesa'}" data-id="${esc(s.id)}"><span class="t">${esc(s.fornitore || s.descrizione || catNome(s.categoria))}</span><span class="v">${eur(s.importo)}</span><span class="s">${breve(s.data)} · ${esc(catNome(s.categoria))}${l ? ' · ' + esc(l.nome) : ''}${s.fissoId ? ' · costo fisso' : ''}${s.fonte === 'diario' ? ' · <span class="chip">Diario</span>' : ''}</span></button>`;
+}
+function vistaSpese() {
+  const anno = UI.spesePer === 'anno';
+  const pre = anno ? UI.anno : UI.mese;
+  const L = tutteSpese().filter(s => s.data.startsWith(pre));
+  const tot = sum(L, s => s.importo);
+  const perCat = CAT.map(([k, n]) => [n, sum(L.filter(s => s.categoria === k), s => s.importo)]).filter(c => c[1] > 0).sort((a, b) => b[1] - a[1]);
+  const max = perCat[0]?.[1] || 1;
+  const ricavi = incassato(pre + (anno ? '-01-01' : '-01'), pre + (anno ? '-12-31' : '-31'));
+  return `
+  ${seg('spesePer', UI.spesePer, [['mese', 'Mese'], ['anno', 'Anno']])}
+  ${nav(anno ? 'anno' : 'mese', anno ? UI.anno : nomeMese(UI.mese))}
+  <div class="hero">
+    <div class="lbl">Spese ${anno ? "dell'anno" : 'del mese'}</div>
+    <div class="big num">${eur0(tot)}</div>
+    <div class="kpis"><div class="kpi"><b>${L.length}</b><span>Movimenti</span></div><div class="kpi"><b>${ricavi ? pct(tot / ricavi) : '—'}</b><span>Rispetto all'incassato</span></div></div>
+  </div>
+  <button class="btn tape" type="button" data-act="spesa">+ Registra una spesa</button>
+  ${perCat.length ? `<section class="card"><h3>Dove vanno i soldi</h3><div class="bars">${perCat.map(([n, v]) => `<div class="bar"><span>${esc(n)}</span><span class="tr"><i style="width:${(v / max * 100).toFixed(1)}%"></i></span><span class="num">${eur0(v)}</span></div>`).join('')}</div></section>` : ''}
+  <section class="card"><h3>Movimenti</h3><div class="list">${L.map(rigaSpesa).join('') || '<div class="small muted">Nessuna spesa in questo periodo.</div>'}</div>
+  <div class="small muted">Le spese segnate «Diario» vengono dal Diario di Posa: qui puoi cambiare la categoria o collegarle a un cantiere, senza modificarle là.</div></section>`;
+}
+function formSpesa(id, preset = {}) {
+  const x = id ? S.conti.spese.find(s => s.id === id) : null;
+  const s = x || { data: UI.tab === 'giornata' ? UI.day : TODAY, importo: '', categoria: 'materiale', fornitore: '', descrizione: '', lavoroId: '', fissoId: '', ...preset };
+  const fis = [['', '— no, è una spesa variabile —'], ...S.conti.fissi.map(f => [f.id, f.nome])];
+  openSheet(x ? 'Modifica spesa' : 'Nuova spesa', `
+    <div class="grid2">${F('Data', inp('data', s.data, 'type="date" required'))}${F('Importo €', inp('importo', s.importo, 'inputmode="decimal" required placeholder="0,00"'))}</div>
+    ${F('Categoria', sel('categoria', CAT, s.categoria))}
+    <div class="grid2">${F('Fornitore', inp('fornitore', s.fornitore, 'placeholder="es. Würth, Eni, bar"'))}${F('Descrizione', inp('descrizione', s.descrizione))}</div>
+    ${F('Cantiere', sel('lavoroId', opzioniLavori(s.data), s.lavoroId))}
+    ${S.conti.fissi.length ? F('È il pagamento di un costo fisso?', sel('fissoId', fis, s.fissoId)) : ''}`,
+    `${x ? '<button class="btn bad" type="button" data-act="delSpesa" data-id="' + esc(x.id) + '">Elimina</button>' : ''}<button class="btn dark" type="submit">Salva</button>`,
+    async fd => {
+      const d = { data: fd.get('data') || TODAY, importo: n2(fd.get('importo')), categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: String(fd.get('descrizione') || '').trim(), lavoroId: fd.get('lavoroId') || '', fissoId: fd.get('fissoId') || '' };
+      if (!d.importo) { toast("Scrivi l'importo"); return false; }
+      await salva('spese', x?.id, d); toast('Spesa salvata');
+    });
+}
+function formSmista(id) {
+  const s = tutteSpese().find(v => v.fonte === 'diario' && v.id === id); if (!s) return;
+  const fis = [['', '— no, è una spesa variabile —'], ...S.conti.fissi.map(f => [f.id, f.nome])];
+  openSheet('Spesa dal Diario', `
+    <div class="card"><div class="row between"><b>${esc(s.fornitore || s.descrizione || 'Spesa')}</b><span class="num">${eur(s.importo)}</span></div><div class="small muted">${esc(giorno(s.data))}${s.descrizione ? ' · ' + esc(s.descrizione) : ''}</div></div>
+    <div class="small muted">Importo e data si cambiano nel Diario. Qui decidi solo come contarla.</div>
+    ${F('Categoria', sel('categoria', CAT, s.categoria))}
+    ${F('Cantiere', sel('lavoroId', opzioniLavori(s.data), s.lavoroId))}
+    ${S.conti.fissi.length ? F('È il pagamento di un costo fisso?', sel('fissoId', fis, s.fissoId)) : ''}`,
+    '<button class="btn dark" type="submit">Salva</button>',
+    async fd => { await salva('smista', id, { categoria: fd.get('categoria'), lavoroId: fd.get('lavoroId') || '', fissoId: fd.get('fissoId') || '' }); toast('Spesa smistata'); });
+}
+
+/* ---------- Costi fissi ---------- */
+function suggerimentiFissi() {
+  const f = S.diario.furgone || {}, nomi = new Set(S.conti.fissi.map(x => x.nome.toLowerCase()));
+  return [['Assicurazione furgone', 'anno', 'furgone', f.assicurazione], ['Bollo furgone', 'anno', 'furgone', f.bollo], ['Tagliando furgone', 'anno', 'furgone', ''], ['Telefono', 'mese', 'telefono', ''], ['Commercialista', 'anno', 'commercialista', ''], ['Conto corrente', 'mese', 'commercialista', ''], ['Abbonamenti e software', 'mese', 'telefono', ''], ['Rata furgone', 'mese', 'furgone', '']].filter(s => !nomi.has(s[0].toLowerCase()));
+}
+function vistaFissi() {
+  const c = CFG(), an = fissiAnnui(), inpsF = tasse(0).fissi;
+  const L = [...S.conti.fissi].sort((a, b) => n2(b.importo) * freqOf(b.freq)[2] - n2(a.importo) * freqOf(a.freq)[2]);
+  const sug = suggerimentiFissi();
+  return `
+  <div class="hero">
+    <div class="lbl">Costi fissi all'anno</div>
+    <div class="big num">${eur0(an)}</div>
+    <div class="kpis"><div class="kpi"><b>${eur0(an / 12)}</b><span>Al mese</span></div><div class="kpi"><b>${eur0(fissoGiorno())}</b><span>Per giorno lavorato (${n2(c.giorni)} giorni)</span></div></div>
+  </div>
+  <button class="btn tape" type="button" data-act="fisso">+ Aggiungi un costo fisso</button>
+  <section class="card"><h3>Le tue voci</h3><div class="list">
+    ${c.inpsNeiFissi ? `<button class="item" type="button" data-act="impostazioni"><span class="t">INPS contributi fissi</span><span class="v">${eur(inpsF)}</span><span class="s">all'anno · dalle impostazioni delle tasse</span></button>` : ''}
+    ${L.map(f => { const fr = freqOf(f.freq); return `<button class="item" type="button" data-act="fisso" data-id="${esc(f.id)}"><span class="t">${esc(f.nome)}</span><span class="v">${eur(f.importo)}</span><span class="s">${fr[1]} · ${eur0(n2(f.importo) * fr[2])} all'anno${f.scadenza ? ' · scade ' + breve(f.scadenza) : ''}</span></button>`; }).join('')}
+    ${!L.length ? '<div class="small muted">Aggiungi furgone, telefono, commercialista e tutto quello che paghi anche quando non lavori.</div>' : ''}
+  </div></section>
+  ${sug.length ? `<section class="card"><h3>Da aggiungere?</h3><div class="row">${sug.map((s, i) => `<button class="btn sm" type="button" data-act="fissoSug" data-arg="${i}">+ ${esc(s[0])}</button>`).join('')}</div>${S.diario.furgone?.targa ? `<div class="small muted">Le scadenze del furgone ${esc(S.diario.furgone.modello || '')} arrivano dal Diario.</div>` : ''}</section>` : ''}`;
+}
+function formFisso(id, preset) {
+  const x = id ? S.conti.fissi.find(f => f.id === id) : null;
+  const f = x || { nome: '', importo: '', freq: 'mese', categoria: 'altro', scadenza: '', ...(preset || {}) };
+  openSheet(x ? 'Modifica costo fisso' : 'Nuovo costo fisso', `
+    ${F('Nome', inp('nome', f.nome, 'required placeholder="es. Assicurazione furgone"'))}
+    <div class="grid2">${F('Importo €', inp('importo', f.importo, 'inputmode="decimal" required placeholder="0,00"'))}${F('Ogni quanto', sel('freq', FREQ.map(q => [q[0], q[1]]), f.freq))}</div>
+    <div class="grid2">${F('Categoria', sel('categoria', CAT, f.categoria))}${F('Prossima scadenza', inp('scadenza', f.scadenza, 'type="date"'))}</div>`,
+    `${x ? '<button class="btn bad" type="button" data-act="delFisso" data-id="' + esc(x.id) + '">Elimina</button>' : ''}<button class="btn dark" type="submit">Salva</button>`,
+    async fd => {
+      const d = { nome: String(fd.get('nome') || '').trim(), importo: n2(fd.get('importo')), freq: fd.get('freq'), categoria: fd.get('categoria'), scadenza: fd.get('scadenza') || '' };
+      if (!d.nome || !d.importo) { toast('Scrivi nome e importo'); return false; }
+      await salva('fissi', x?.id, d); toast('Costo fisso salvato');
+    });
+}
+
+/* ---------- Cassa e tasse ---------- */
+function ripartizione(da, a) {
+  const anno = da.slice(0, 4), fm = fissiAnnui() / 12;
+  let inc = 0, tx = 0, fis = 0, mesi = 0;
+  for (let k = da.slice(0, 7); k <= a.slice(0, 7); k = shiftMonth(k, 1)) {
+    const prima = incassato(anno + '-01-01', addDays(k + '-01', -1)), im = incassato(k + '-01', k + '-31');
+    inc += im; tx += tVar(prima + im) - tVar(prima); fis += fm; mesi++;
+  }
+  const varb = sum(variabili(tutteSpese().filter(s => s.data >= da && s.data <= a)), s => s.importo);
+  return { inc, tx, fis, varb, resta: inc - tx - fis - varb, mesi };
+}
+function vistaCassa() {
+  const c = CFG(), anno = UI.cassaPer === 'anno';
+  const da = anno ? UI.anno + '-01-01' : UI.mese + '-01', a = anno ? UI.anno + '-12-31' : UI.mese + '-31';
+  const r = ripartizione(da, a);
+  const parti = [['Tasse e INPS', r.tx, 'var(--c2)'], ['Costi fissi', r.fis, 'var(--c1)'], ['Spese variabili', r.varb, 'var(--c3)'], ['Resta a te', Math.max(0, r.resta), 'var(--c5)']];
+  const den = Math.max(r.inc, r.tx + r.fis + r.varb) || 1;
+  const cento = v => r.inc ? eur0(v / r.inc * 100) : '—';
+  const y = UI.anno, ytd = incassato(y + '-01-01', y === TODAY.slice(0, 4) ? TODAY : y + '-12-31');
+  const passati = y === TODAY.slice(0, 4) ? Math.max(1, daysBetween(y + '-01-01', TODAY) + 1) : 365;
+  const proie = y === TODAY.slice(0, 4) && passati > 30 ? ytd / passati * 365 : ytd;
+  const t = tasse(ytd), tp = tasse(proie);
+  const inArrivo = sum(lavoriTutti().filter(l => ['cons', 'fatt'].includes(l.amm) && l.data <= TODAY), l => l.imp);
+  return `
+  ${seg('cassaPer', UI.cassaPer, [['mese', 'Mese'], ['anno', 'Anno']])}
+  ${nav(anno ? 'anno' : 'mese', anno ? UI.anno : nomeMese(UI.mese))}
+  <div class="hero">
+    <div class="lbl">Incassato ${anno ? "nell'anno" : 'nel mese'}</div>
+    <div class="big num">${eur0(r.inc)}</div>
+    <div class="stackbar" aria-hidden="true">${parti.map(p => `<i style="width:${(p[1] / den * 100).toFixed(2)}%;background:${p[2]}"></i>`).join('')}</div>
+  </div>
+  <section class="card"><h3>Come si divide quello che incassi</h3>
+    <div class="legend">${parti.map(p => `<div><s style="background:${p[2]}"></s><span>${p[0]}</span><b class="num">${eur0(p[1])}</b></div>`).join('')}</div>
+    ${r.resta < 0 ? `<div class="notice">Nel periodo mancano <b>${eur0(-r.resta)}</b> per coprire tasse, costi fissi e spese.</div>` : ''}
+    ${r.inc ? `<div class="notice in">Su ogni <b>100 €</b> incassati: <b>${cento(r.tx)}</b> per tasse e INPS, <b>${cento(r.fis)}</b> per i costi fissi, <b>${cento(r.varb)}</b> per le spese, <b>${cento(Math.max(0, r.resta))}</b> restano a te.</div>` : ''}
+    <div class="small muted">L'incassato sono i lavori e gli interventi segnati «Incassato» nel Diario, alla data del lavoro. Le tasse tengono conto di quanto hai già incassato nell'anno. I costi fissi sono ${eur0(fissiAnnui() / 12)} al mese.</div>
+  </section>
+  <section class="card"><div class="row between"><h3>Tasse ${esc(y)}</h3><span class="chip warn">stima</span></div>
+    <div class="kpis light">
+      <div class="kpi"><b>${eur0(ytd)}</b><span>Incassato finora</span></div>
+      <div class="kpi"><b>${eur0(t.tot)}</b><span>Tasse e INPS su questo</span></div>
+      <div class="kpi"><b>${pct(marginale(ytd))}</b><span>Da accantonare su ogni nuovo incasso</span></div>
+      ${inArrivo ? `<div class="kpi"><b>${eur0(inArrivo)}</b><span>Fatturato ancora da incassare</span></div>` : ''}
+    </div>
+    <div class="list">
+      <div class="item"><span class="t">Reddito forfettario (${c.coeff}%)</span><span class="v">${eur(t.red)}</span></div>
+      <div class="item"><span class="t">INPS artigiani</span><span class="v">${eur(t.inps)}</span><span class="s">fissi ${eur0(t.fissi)} + ${c.inpsAliq}% sopra ${eur0(c.minimale)}${c.rid35 ? ', con riduzione del 35%' : ''}</span></div>
+      <div class="item"><span class="t">Imponibile (reddito meno INPS)</span><span class="v">${eur(t.imponibile)}</span></div>
+      <div class="item"><span class="t">Imposta sostitutiva ${c.aliquota}%</span><span class="v">${eur(t.imposta)}</span></div>
+    </div>
+    ${proie > ytd + 1 ? `<div class="notice in">Se continui a questo ritmo chiudi l'anno a circa <b>${eur0(proie)}</b> di incassato, con circa <b>${eur0(tp.tot)}</b> tra tasse e INPS.</div>` : ''}
+    <button class="btn sm" type="button" data-act="impostazioni">Cambia aliquota e valori INPS</button>
+  </section>
+  <section class="card"><h3>Scadenze di pagamento</h3><div class="list">
+    ${[['16 febbraio', 'INPS fissi, 4ª rata dell\'anno prima'], ['16 maggio', 'INPS fissi, 1ª rata'], ['30 giugno', 'Saldo imposta e INPS sopra il minimale + 1° acconto'], ['20 agosto', 'INPS fissi, 2ª rata'], ['16 novembre', 'INPS fissi, 3ª rata'], ['30 novembre', '2° acconto imposta e INPS sopra il minimale']].map(([d, s]) => `<div class="item"><span class="t">${d}</span><span class="s">${s}</span></div>`).join('')}
+  </div><div class="small muted">Date indicative: le scadenze precise e gli importi degli acconti li conferma il commercialista.</div></section>`;
+}
+function formImpostazioni() {
+  const c = CFG();
+  openSheet('Impostazioni tasse', `
+    <div class="notice">Valori di partenza: forfettario con coefficiente 86% (posa di infissi) e INPS artigiani 2025. Controlli con il commercialista quelli del 2027.</div>
+    ${F('Imposta sostitutiva', sel('aliquota', [['5', '5% (primi 5 anni di attività)'], ['15', '15%']], c.aliquota))}
+    <div class="grid2">${F('Coefficiente di redditività %', inp('coeff', c.coeff, 'inputmode="decimal"'))}${F('Giorni lavorativi all\'anno', inp('giorni', c.giorni, 'inputmode="numeric"'))}</div>
+    <div class="grid2">${F('INPS contributi fissi €/anno', inp('inpsFissi', c.inpsFissi, 'inputmode="decimal"'))}${F('Reddito minimale INPS €', inp('minimale', c.minimale, 'inputmode="decimal"'))}</div>
+    ${F('INPS sopra il minimale %', inp('inpsAliq', c.inpsAliq, 'inputmode="decimal"'))}
+    <label class="check"><input type="checkbox" name="rid35" id="f_rid35"${c.rid35 ? ' checked' : ''}> Ho chiesto la riduzione INPS del 35% per i forfettari</label>
+    <label class="check"><input type="checkbox" name="inpsNeiFissi" id="f_inpsNeiFissi"${c.inpsNeiFissi ? ' checked' : ''}> Conta i contributi INPS fissi tra i costi fissi</label>`,
+    '<button class="btn" type="button" data-act="cfgReset">Valori di partenza</button><button class="btn dark" type="submit">Salva</button>',
+    async fd => {
+      const d = { aliquota: n2(fd.get('aliquota')), coeff: n2(fd.get('coeff')) || 86, giorni: n2(fd.get('giorni')) || 220, inpsFissi: n2(fd.get('inpsFissi')), minimale: n2(fd.get('minimale')), inpsAliq: n2(fd.get('inpsAliq')), rid35: !!fd.get('rid35'), inpsNeiFissi: !!fd.get('inpsNeiFissi') };
+      await salva('cfg', 'impostazioni', d); toast('Impostazioni salvate');
+    });
+}
+
+/* ---------- Social ---------- */
+const isVideo = m => /^video\//.test(m.tipo || '') || /\.(mp4|mov|m4v|webm)$/i.test(m.nome || '');
+const vedibile = m => /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/)/i.test(m.tipo || '') || /\.(jpe?g|png|webp|gif|heic|mp4|mov|m4v|webm)$/i.test(m.nome || '');
+function tile(m, act, id) {
+  const media = !vedibile(m) ? `<span class="nopv">${esc(m.nome || 'file')}</span>`
+    : isVideo(m) ? `<video muted playsinline preload="metadata" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}"></video><span class="play">▶</span>`
+    : `<img alt="${esc(m.nome || '')}" loading="lazy" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}">`;
+  const st = m.stato ? statoOf(m.stato) : null;
+  return `<button class="tile" type="button" data-act="${act}" data-id="${esc(id)}">${media}${st ? `<span class="tag">${esc(st[1])}</span>` : ''}</button>`;
+}
+function vistaSocial() {
+  const tutti = [...S.conti.media].sort((a, b) => String(b.data || '').localeCompare(String(a.data || '')));
+  const L = UI.soc === 'tutti' ? tutti : tutti.filter(m => (m.stato || 'da_usare') === UI.soc);
+  const usati = new Set(S.conti.media.filter(m => m.bucket === 'file').map(m => m.path));
+  const dalDiario = lavoriTutti().flatMap(l => (l.all || []).filter(a => a.path && /^(image|video)\//.test(a.tipo || '') && !usati.has(a.path)).map(a => ({ ...a, bucket: 'file', lavoroId: l.key, data: l.data })));
+  const raw = dalDiario.filter(a => !vedibile(a)).length;
+  return `
+  <div class="hero">
+    <div class="lbl">Foto e video per i social</div>
+    <div class="kpis">${STATI.map(s => `<div class="kpi"><b>${tutti.filter(m => (m.stato || 'da_usare') === s[0]).length}</b><span>${s[1]}</span></div>`).join('')}</div>
+    <label class="btn tape" for="upMedia">${UI.carico ? esc(UI.carico) : '+ Carica foto e video'}</label>
+    <input type="file" id="upMedia" accept="image/*,video/*" multiple hidden>
+  </div>
+  ${seg('soc', UI.soc, [['tutti', 'Tutti'], ...STATI.map(s => [s[0], s[1]])])}
+  <div class="gal">${L.map(m => tile(m, 'media', m.id)).join('')}</div>
+  ${!L.length ? '<div class="empty">Nessun contenuto qui. Carica le foto prima e dopo dei cantieri: le ritrovi divise per cantiere e per stato.</div>' : ''}
+  <div class="small muted">Massimo 50 MB per file: i video lunghi vanno accorciati o esportati più leggeri (1080p).</div>
+  ${dalDiario.length ? `<details class="card" id="dalDiario"${UI.diarioAperto ? ' open' : ''}><summary><b>Foto dei cantieri dal Diario</b> <span class="muted">(${dalDiario.length})</span></summary>
+    <div class="small muted">Tocca una foto per aggiungerla ai contenuti social. Il file resta nel Diario, non viene copiato né cancellato.${raw ? ` ${raw} file sono RAW (.dng) e si vedono solo scaricandoli.` : ''}</div>
+    <div class="gal">${dalDiario.slice(0, 120).map((a, i) => tile(a, 'usaDiario', a.lavoroId + '|' + a.path)).join('')}</div></details>` : ''}`;
+}
+async function caricaMedia(files) {
+  const ok = [...files].filter(f => f.size <= MAX_FILE), tropi = files.length - ok.length;
+  if (tropi) toast(`${tropi} file superano 50 MB e non sono stati caricati`);
+  let i = 0;
+  for (const f of ok) {
+    i++; UI.carico = `Carico ${i} di ${ok.length}…`; render();
+    const ext = (f.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const path = `${S.owner}/${uuid()}.${ext}`;
+    const { error } = await sb.storage.from('social').upload(path, f, { contentType: f.type || 'application/octet-stream', upsert: false });
+    if (error) { console.warn(error); toast(`Non riesco a caricare ${f.name}`); continue; }
+    await salva('media', null, { bucket: 'social', path, nome: f.name, tipo: f.type || '', size: f.size, data: TODAY, fase: '', stato: 'da_usare', lavoroId: '', nota: '' });
+  }
+  UI.carico = ''; render();
+  if (ok.length) toast(ok.length === 1 ? 'File caricato' : `${ok.length} file caricati`);
+}
+async function linkDownload(m) {
+  const { data } = await sb.storage.from(m.bucket).createSignedUrl(m.path, 3600, { download: m.nome || true });
+  return data?.signedUrl || '';
+}
+async function formMedia(id) {
+  const m = S.conti.media.find(x => x.id === id); if (!m) return;
+  const prev = !vedibile(m) ? `<div class="notice">Questo file non ha anteprima nel browser: scaricalo per vederlo.</div>`
+    : isVideo(m) ? `<video class="preview" controls playsinline data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}"></video>`
+    : `<img class="preview" alt="" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}">`;
+  openSheet(m.nome || 'Contenuto', `${prev}
+    <div class="grid2">${F('Stato', sel('stato', STATI.map(s => [s[0], s[1]]), m.stato || 'da_usare'))}${F('Momento', sel('fase', [['', '—'], ...FASI], m.fase))}</div>
+    ${F('Cantiere', sel('lavoroId', opzioniLavori(), m.lavoroId))}
+    ${F('Idea per il post', `<textarea name="nota" id="f_nota" placeholder="es. Prima e dopo: sostituzione finestre in PVC, posa con nastri">${esc(m.nota || '')}</textarea>`)}
+    <a class="btn" id="dlLink" href="#" target="_blank" rel="noopener">Scarica il file</a>
+    ${m.bucket === 'file' ? '<div class="small muted">Il file è nel Diario di Posa: «Togli» lo toglie solo da questa lista.</div>' : ''}`,
+    `<button class="btn bad" type="button" data-act="delMedia" data-id="${esc(m.id)}">${m.bucket === 'file' ? 'Togli' : 'Elimina'}</button><button class="btn dark" type="submit">Salva</button>`,
+    async fd => { await salva('media', m.id, { ...stripId(m), stato: fd.get('stato'), fase: fd.get('fase') || '', lavoroId: fd.get('lavoroId') || '', nota: String(fd.get('nota') || '').trim() }); toast('Salvato'); });
+  const u = await linkDownload(m); const a = $('#dlLink'); if (a && u) a.href = u;
+}
+
+/* ---------- accesso ---------- */
+function vistaLogin() {
+  return `<section class="card login"><h3>Accedi</h3><div class="small muted">Usa le stesse credenziali del Diario di Posa.</div>
+  <form id="loginForm" class="grid2" style="grid-template-columns:1fr">
+    ${F('Email', '<input name="email" type="email" autocomplete="username" required>')}
+    ${F('Password', '<input name="password" type="password" autocomplete="current-password" required>')}
+    <button class="btn dark" type="submit">Entra</button></form></section>`;
+}
+
+/* ---------- disegno ---------- */
+function render() {
+  const main = $('#main');
+  const logged = !!S.uid;
+  $('#tabsNav').hidden = !logged; $('#cfgBtn').hidden = !logged;
+  if (!logged) { main.innerHTML = vistaLogin(); return; }
+  if (!UI.caricati) { main.innerHTML = '<div class="empty">Leggo i dati…</div>'; return; }
+  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button class="tab" type="button" data-act="tab" data-arg="${k}" aria-current="${k === UI.tab}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>${l}</button>`).join('');
+  const V = { giornata: vistaGiornata, spese: vistaSpese, fissi: vistaFissi, cassa: vistaCassa, social: vistaSocial }[UI.tab] || vistaGiornata;
+  main.innerHTML = V();
+  riempiAnteprime();
+}
+
+/* ---------- eventi ---------- */
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const { act, arg, id } = b.dataset;
+  switch (act) {
+    case 'tab': UI.tab = arg; location.hash = arg; scrollTo(0, 0); render(); break;
+    case 'day': UI.day = addDays(UI.day, +arg); render(); break;
+    case 'mese': UI.mese = shiftMonth(UI.mese, +arg); UI.anno = UI.mese.slice(0, 4); render(); break;
+    case 'anno': UI.anno = String(+UI.anno + +arg); render(); break;
+    case 'spesePer': UI.spesePer = arg; render(); break;
+    case 'cassaPer': UI.cassaPer = arg; render(); break;
+    case 'soc': UI.soc = arg; render(); break;
+    case 'close': closeSheet(); break;
+    case 'spesa': formSpesa(id, arg ? { data: arg } : {}); break;
+    case 'spesaCantiere': { const l = lavoroDi(arg); formSpesa(null, { lavoroId: arg, data: l?.data || TODAY }); break; }
+    case 'smista': formSmista(id); break;
+    case 'cantiere': apriCantiere(arg); break;
+    case 'delSpesa': if (await elimina('spese', id)) { closeSheet(); toast('Spesa eliminata'); } break;
+    case 'fisso': formFisso(id); break;
+    case 'fissoSug': { const s = suggerimentiFissi()[+arg]; if (s) formFisso(null, { nome: s[0], freq: s[1], categoria: s[2], scadenza: s[3] || '' }); break; }
+    case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
+    case 'impostazioni': formImpostazioni(); break;
+    case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0 }); closeSheet(); toast('Valori di partenza ripristinati'); break;
+    case 'media': formMedia(id); break;
+    case 'usaDiario': { const [lavoroId, path] = id.split('|'); const l = lavoroDi(lavoroId); const a = (l?.all || []).find(x => x.path === path); if (!a) break; await salva('media', null, { bucket: 'file', path, nome: a.nome || '', tipo: a.tipo || '', size: 0, data: l.data, fase: '', stato: 'da_usare', lavoroId, nota: '' }); toast('Aggiunta ai contenuti'); break; }
+    case 'delMedia': {
+      const m = S.conti.media.find(x => x.id === id); if (!m) break;
+      if (m.bucket === 'social') { const { error } = await sb.storage.from('social').remove([m.path]); if (error) { toast('Non riesco a eliminare il file'); break; } }
+      if (await elimina('media', id)) { closeSheet(); toast(m.bucket === 'social' ? 'File eliminato' : 'Tolto dai contenuti'); }
+      break;
+    }
+  }
+});
+document.addEventListener('change', e => { if (e.target.id === 'upMedia' && e.target.files.length) caricaMedia(e.target.files); });
+document.addEventListener('toggle', e => { if (e.target.id === 'dalDiario') UI.diarioAperto = e.target.open; }, true);
+document.addEventListener('submit', async e => {
+  if (e.target.id !== 'loginForm') return;
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const { error } = await sb.auth.signInWithPassword({ email: String(fd.get('email')).trim(), password: String(fd.get('password')) });
+  if (error) toast('Email o password non corrette');
+});
+addEventListener('hashchange', () => { const h = location.hash.slice(1); if (TABS.some(t => t[0] === h) && h !== UI.tab) { UI.tab = h; render(); } });
+
+/* ---------- avvio ---------- */
+{
+  const h = location.hash.slice(1); if (TABS.some(t => t[0] === h)) UI.tab = h;
+  let avviato = false;
+  sb.auth.onAuthStateChange(async (_ev, session) => {
+    const uid = session?.user?.id || null;
+    if (uid === S.uid && avviato) return;
+    avviato = true; S.uid = uid; S.email = session?.user?.email || '';
+    if (!uid) { UI.caricati = false; render(); return; }
+    render();
+    setTimeout(async () => { await trovaOwner(); await carica(); }, 0);
+  });
+  addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.uid && UI.caricati) carica(); });
+}

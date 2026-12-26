@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Conti Cassero</title>
+<meta name="description" content="Spese, costi fissi, tasse del forfettario, costo della giornata e foto e video per i social.">
+<meta name="theme-color" content="#383E42">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Conti">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icone/favicon-64.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icone/icona-iphone-nera.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <h1 class="brand"><img class="logo" src="icone/logo-scritta.png" alt="Cassero Installazioni" width="125" height="40"><span class="brand-t">Conti<small>spese · tasse · social</small></span></h1>
+    <div class="top-actions">
+      <span class="sync" id="sync"></span>
+      <button class="iconbtn" id="cfgBtn" data-act="impostazioni" aria-label="Impostazioni" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    </div>
+  </div>
+  <div class="tape" aria-hidden="true"></div>
+</header>
+
+<main id="main"><div class="empty">Caricamento…</div></main>
+
+<nav class="tabs" aria-label="Sezioni" id="tabsNav" hidden><div class="tabs-in" id="tabs"></div></nav>
+
+<dialog class="sheet" id="sheet">
+  <form class="sheet-card" id="sheetForm" autocomplete="off" novalidate>
+    <div class="sheet-h"><h2 id="sheetTitle"></h2><button type="button" data-act="close" aria-label="Chiudi">×</button></div>
+    <div class="sheet-b" id="sheetBody"></div>
+    <div class="sheet-f" id="sheetFoot"></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" hidden></div>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
