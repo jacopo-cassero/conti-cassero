@@ -215,3 +215,10 @@ table.tt tr.cur td{font-weight:700}
 /* trasferta: i km sul posto si vedono solo con la casella spuntata */
 .kmloc{display:none;gap:6px}
 .trasf:has(input:checked) ~ .kmloc{display:grid}
+/* pocket Revolut */
+.pkdiv{grid-column:1/-1;display:grid;gap:4px;margin:6px 0 2px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04)}
+.pkdiv>div{display:flex;justify-content:space-between;gap:10px;font-size:.88rem}
+.pkdiv .resta{border-top:1px solid rgba(255,255,255,.08);padding-top:4px;opacity:.7}
+.item.pk{display:grid}
+.item.pk .btn{grid-column:1/-1;justify-self:start;margin-top:4px}
+.item.pk.fatto .pkdiv{opacity:.55}

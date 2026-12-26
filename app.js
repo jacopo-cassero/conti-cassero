@@ -39,10 +39,10 @@ const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti
 const autoCat = m => { if (m.categoria && m.categoria !== 'altro') return m.categoria; const t = `${m.descrizione || ''} ${m.fornitore || ''}`; for (const [re, c] of REGOLE) if (re.test(t)) return c; return m.categoria || 'altro'; };
 const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1], ['biennio', 'ogni 2 anni', 0.5]];
 const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
-const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20, inizio: '2027-01-01', saldoIniziale: null };
+const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20, inizio: '2027-01-01', saldoIniziale: null, pImposta: 'Imposta sostitutiva', pInps: 'INPS', pAltre: 'Altre tasse' };
 
 /* ---------- stato ---------- */
-const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], smista: {}, cantieri: {}, media: [], cfg: {} } };
+const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} } };
 const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', cantF: 'tutti', repPer: 'mese', repRef: TODAY, caricati: false };
 const CFG = () => ({ ...CFG0, ...S.conti.cfg });
 // i conti partono da questa data: prima è tutto a zero
@@ -129,10 +129,10 @@ async function carica() {
     ]);
     const D = { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} };
     for (const r of dia) { if (r.kind === 'cfg') { if (r.id === 'furgone') D.furgone = r.data || {}; if (r.id === 'azienda') D.azienda = r.data || {}; } else D[r.kind].push({ id: r.id, ...r.data }); }
-    const K = { spese: [], fissi: [], smista: {}, cantieri: {}, media: [], cfg: {} };
+    const K = { spese: [], fissi: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} };
     for (const r of con) {
       if (r.kind === 'cfg') K.cfg = r.data || {};
-      else if (r.kind === 'smista' || r.kind === 'cantieri') K[r.kind][r.id] = r.data || {};
+      else if (r.kind === 'smista' || r.kind === 'cantieri' || r.kind === 'pocket') K[r.kind][r.id] = r.data || {};
       else if (K[r.kind]) K[r.kind].push({ id: r.id, ...r.data });
     }
     S.diario = D; S.conti = K; UI.caricati = true;
@@ -147,7 +147,7 @@ async function salva(kind, id, data) {
   const { error } = await sb.from('conti_records').upsert({ user_id: S.owner, kind, id, data, deleted: false, updated_at: new Date().toISOString() });
   if (error) { console.warn(error); toast('Salvataggio non riuscito'); return null; }
   if (kind === 'cfg') S.conti.cfg = data;
-  else if (kind === 'smista' || kind === 'cantieri') S.conti[kind][id] = data;
+  else if (kind === 'smista' || kind === 'cantieri' || kind === 'pocket') S.conti[kind][id] = data;
   else { const a = S.conti[kind], i = a.findIndex(x => x.id === id); const v = { id, ...data }; if (i >= 0) a[i] = v; else a.push(v); }
   render();
   return id;
@@ -155,7 +155,7 @@ async function salva(kind, id, data) {
 async function elimina(kind, id) {
   const { error } = await sb.from('conti_records').update({ deleted: true, updated_at: new Date().toISOString() }).match({ user_id: S.owner, kind, id });
   if (error) { toast('Eliminazione non riuscita'); return false; }
-  if (kind === 'smista' || kind === 'cantieri') delete S.conti[kind][id]; else S.conti[kind] = S.conti[kind].filter(x => x.id !== id);
+  if (kind === 'smista' || kind === 'cantieri' || kind === 'pocket') delete S.conti[kind][id]; else S.conti[kind] = S.conti[kind].filter(x => x.id !== id);
   render();
   return true;
 }
@@ -342,10 +342,20 @@ function formSaldo() {
       await salva('cfg', 'impostazioni', { ...S.conti.cfg, inizio: fd.get('inizio') || CFG0.inizio, saldoIniziale: v === '' ? null : n2(v) }); toast('Saldo salvato');
     });
 }
+function avvisoPocket() {
+  const P = pocketAnno(TODAY.slice(0, 4));
+  if (P.daSpostare < 0.5) return '';
+  const r = P.daFare[P.daFare.length - 1];
+  return `<section class="card"><h3>Da spostare nei pocket</h3>
+    <div class="small muted">${P.daFare.length === 1 ? `Dall'incasso di ${esc(r.nome)} (${eur(r.imp)}):` : `Da ${P.daFare.length} incassi non ancora divisi:`}</div>
+    <div class="pkdiv">${P.nomi.map(n => { const v = sum(P.daFare, x => x.P[n] || 0); return v ? `<div><span>${esc(n)}</span><b class="num">${eur(v)}</b></div>` : ''; }).join('')}</div>
+    <button class="btn sm" type="button" data-act="tab" data-arg="cassa">Vedi incasso per incasso</button></section>`;
+}
 function vistaHome() {
   const y = UI.anno, g = graficoAnno(y), saldo = g.te - g.tu;
   return `
   ${quickSpesa()}
+  ${avvisoPocket()}
   ${cardConto()}
   <section class="card"><div class="row between"><h3>Entrate e uscite</h3>${nav('anno', y)}</div>
     <div class="kpis light"><div class="kpi"><b class="pos">${eur0(g.te)}</b><span>Entrate</span></div><div class="kpi"><b class="neg">${eur0(g.tu)}</b><span>Uscite</span></div><div class="kpi"><b>${eur0(saldo)}</b><span>Differenza</span></div></div>
@@ -788,6 +798,70 @@ function ripartizione(da, a) {
   const varb = sum(nonTasse(variabili(tutteSpese().filter(s => s.data >= da && s.data <= a))), s => s.importo);
   return { inc, tx, fis, varb, resta: inc - tx - fis - varb, mesi };
 }
+/* ---------- pocket Revolut: quanto mettere da parte da ogni incasso ---------- */
+// ogni incasso, in ordine di data nell'anno, paga la sua parte di imposta e INPS (le tasse crescono con l'incassato)
+// e la quota dei costi fissi delle tasse (INPS fissi, camera di commercio, INAIL) maturata dall'incasso prima
+function incassiAnno(y) {
+  const da = y + '-01-01' > INIZIO() ? y + '-01-01' : INIZIO(), a = y + '-12-31';
+  const L = lavoriTutti().filter(l => incassatoL(l) && l.imp > 0 && l.data >= da && l.data <= a && l.data <= TODAY).map(l => ({ key: l.key, data: l.data, nome: l.nome || 'Senza cliente', descr: l.descr, imp: l.imp }));
+  const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && n2(m.importo) > 0 && m.data >= da && m.data <= a && m.data <= TODAY).map(m => ({ key: 'movimenti:' + m.id, data: m.data, nome: m.cliente || m.descrizione || 'Entrata', descr: m.descrizione || '', imp: n2(m.importo) }));
+  return [...L, ...E].sort((x, z) => x.data.localeCompare(z.data) || x.key.localeCompare(z.key));
+}
+const pocketNomi = () => { const c = CFG(); return { imposta: c.pImposta || 'Imposta sostitutiva', inps: c.pInps || 'INPS', altre: c.pAltre || 'Altre tasse' }; };
+function pocketAnno(y) {
+  return memo('pocket:' + y, () => {
+    const c = CFG(), I = incassiAnno(y), N = pocketNomi();
+    const fissiAnno = tasse(0).fissi, altreAnno = n2(c.camerale) + n2(c.inail);
+    const d0 = y + '-01-01' > INIZIO() ? y + '-01-01' : INIZIO();
+    const quota = (tot, d) => tot * Math.min(365, daysBetween(d0, d) + 1) / 365;
+    let prima = 0, datiF = 0, datiA = 0;
+    const R = I.map(x => {
+      const t0 = tasse(prima), t1 = tasse(prima + x.imp);
+      let imposta = t1.imposta - t0.imposta, inps = t1.inpsVar - t0.inpsVar;
+      const bollo = x.imp > 77.47 && x.key.startsWith('lavori:') ? 2 : 0;
+      // quota fissi maturata fino a oggi, senza superare quello che resta dell'incasso (il resto passa al prossimo)
+      let libero = Math.max(0, x.imp - imposta - inps - bollo);
+      const f = Math.min(libero, Math.max(0, quota(fissiAnno, x.data) - datiF)); datiF += f; libero -= f;
+      const a = Math.min(libero, Math.max(0, quota(altreAnno, x.data) - datiA)); datiA += a;
+      prima += x.imp;
+      const P = {}; const add = (k, v) => { if (v > 0.004) P[N[k]] = (P[N[k]] || 0) + v; };
+      add('imposta', imposta); add('inps', inps + f); add('altre', a + bollo);
+      const tot = sum(Object.values(P), v => v);
+      return { ...x, P, tot, resta: x.imp - tot, fatto: !!S.conti.pocket[x.key]?.fatto };
+    });
+    const nomi = [...new Set([N.imposta, N.inps, N.altre])];
+    const totali = Object.fromEntries(nomi.map(n => [n, sum(R, r => r.P[n] || 0)]));
+    const daFare = R.filter(r => !r.fatto && r.tot > 0);
+    return { R, nomi, totali, daFare, daSpostare: sum(daFare, r => r.tot) };
+  });
+}
+function cardPocket(y) {
+  const P = pocketAnno(y), N = pocketNomi();
+  const riga = r => `<div class="item pk${r.fatto ? ' fatto' : ''}"><span class="t">${esc(r.nome)}</span><span class="v">${eur(r.imp)}</span>
+    <span class="s">${breve(r.data)}${r.descr ? ' · ' + esc(r.descr.slice(0, 40)) : ''}</span>
+    <div class="pkdiv">${P.nomi.map(n => r.P[n] ? `<div><span>${esc(n)}</span><b class="num">${eur(r.P[n])}</b></div>` : '').join('')}<div class="resta"><span>Resta sul conto principale</span><b class="num">${eur(r.resta)}</b></div></div>
+    ${r.tot > 0 ? `<button class="btn sm${r.fatto ? '' : ' dark'}" type="button" data-act="pocketFatto" data-arg="${esc(r.key)}">${r.fatto ? '✓ Spostato nei pocket' : 'Segna come spostato'}</button>` : ''}</div>`;
+  const ultimi = [...P.R].reverse();
+  return `<section class="card"><div class="row between"><h3>Pocket Revolut ${esc(y)}</h3><button class="linkbtn" type="button" data-act="pocketNomi">Nomi dei pocket</button></div>
+    ${P.R.length ? `
+    ${P.daSpostare > 0.5 ? `<div class="notice">Da spostare nei pocket: <b>${eur(P.daSpostare)}</b> da ${P.daFare.length} ${P.daFare.length === 1 ? 'incasso' : 'incassi'}.</div>` : '<div class="notice in">Tutti gli incassi sono già divisi nei pocket.</div>'}
+    <table class="tt"><thead><tr><th>Pocket</th><th>Da avere messo nel ${esc(y)}</th></tr></thead><tbody>
+    ${P.nomi.map(n => `<tr><td>${esc(n)}</td><td class="num">${eur0(P.totali[n])}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>Totale nei pocket</td><td class="num">${eur0(sum(P.nomi, n => P.totali[n]))}</td></tr></tfoot></table>
+    <div class="list">${ultimi.map(riga).join('')}</div>` : `<div class="small muted">Quando nel Diario segni un lavoro come «Incassato», qui ti dico quanto spostare in ogni pocket.</div>`}
+    <div class="small muted"><b>${esc(N.imposta)}</b>: imposta sostitutiva su quell'incasso. <b>${esc(N.inps)}</b>: INPS oltre il minimale su quell'incasso, più la parte dei contributi fissi maturata dall'incasso precedente. <b>${esc(N.altre)}</b>: camera di commercio e INAIL, più 2 € di bollo per fattura. Le tasse salgono man mano che incassi, quindi da ogni incasso va messo da parte un po' di più. Quando paghi un F24, prendi i soldi dal pocket. Sono stime: le cifre giuste le conferma il commercialista.</div>
+  </section>`;
+}
+function formPocketNomi() {
+  const N = pocketNomi();
+  openSheet('Nomi dei pocket', `
+    <div class="small muted">Scrivi i nomi come li hai su Revolut. Se usi un solo pocket per più voci, dai lo stesso nome: le cifre si sommano.</div>
+    ${F('Pocket per l\'imposta sostitutiva', inp('pImposta', N.imposta))}
+    ${F('Pocket per l\'INPS', inp('pInps', N.inps))}
+    ${F('Pocket per camera di commercio, INAIL e bolli', inp('pAltre', N.altre))}`,
+    '<button class="btn dark" type="submit">Salva</button>',
+    async fd => { const t = k => String(fd.get(k) || '').trim(); await salva('cfg', 'impostazioni', { ...S.conti.cfg, pImposta: t('pImposta'), pInps: t('pInps'), pAltre: t('pAltre') }); toast('Nomi salvati'); });
+}
 function vistaCassa() {
   const c = CFG(), anno = UI.cassaPer === 'anno';
   const da = anno ? UI.anno + '-01-01' : UI.mese + '-01', a = anno ? UI.anno + '-12-31' : UI.mese + '-31';
@@ -808,6 +882,7 @@ function vistaCassa() {
     <div class="big num">${eur0(r.inc)}</div>
     <div class="stackbar" aria-hidden="true">${parti.map(p => `<i style="width:${(p[1] / den * 100).toFixed(2)}%;background:${p[2]}"></i>`).join('')}</div>
   </div>
+  ${cardPocket(UI.anno)}
   <section class="card"><h3>Come si divide quello che incassi</h3>
     <div class="legend">${parti.map(p => `<div><s style="background:${p[2]}"></s><span>${p[0]}</span><b class="num">${eur0(p[1])}</b></div>`).join('')}</div>
     ${r.resta < 0 ? `<div class="notice">Nel periodo mancano <b>${eur0(-r.resta)}</b> per coprire tasse, costi fissi e spese.</div>` : ''}
@@ -942,6 +1017,8 @@ document.addEventListener('click', async e => {
     case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
     case 'impostazioni': formImpostazioni(); break;
     case 'saldo': formSaldo(); break;
+    case 'pocketNomi': formPocketNomi(); break;
+    case 'pocketFatto': { const v = !S.conti.pocket[arg]?.fatto; if (await salva('pocket', arg, { fatto: v, il: TODAY })) toast(v ? 'Segnato come spostato' : 'Tolto il segno'); break; }
     case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0, inizio: INIZIO(), saldoIniziale: CFG().saldoIniziale }); closeSheet(); toast('Valori di partenza ripristinati'); break;
   }
 });
