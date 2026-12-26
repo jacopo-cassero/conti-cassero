@@ -1,7 +1,7 @@
 {
   "name": "Conti Cassero",
   "short_name": "Conti",
-  "description": "Spese, costi fissi, tasse del forfettario, costo della giornata e foto e video per i social.",
+  "description": "Spese, costi fissi, tasse del forfettario, costo della giornata e guadagno di ogni cantiere.",
   "lang": "it",
   "start_url": "./",
   "scope": "./",

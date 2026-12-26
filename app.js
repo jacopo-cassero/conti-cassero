@@ -1,5 +1,5 @@
-// Conti Cassero: spese, costi fissi, tasse del forfettario, costo della giornata, foto e video per i social.
-// Legge i dati del Diario di Posa (tabella records) senza mai modificarli; scrive solo in conti_records e nel bucket "social".
+// Conti Cassero: spese, costi fissi, tasse del forfettario, costo della giornata e dei cantieri.
+// Legge i dati del Diario di Posa (tabella records) senza mai modificarli; scrive solo in conti_records e nel bucket "social" (dove stanno le foto degli scontrini).
 
 import { preparaFoto, leggiTesto, datiScontrino } from './scontrino.js';
 
@@ -39,16 +39,11 @@ const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti
 const autoCat = m => { if (m.categoria && m.categoria !== 'altro') return m.categoria; const t = `${m.descrizione || ''} ${m.fornitore || ''}`; for (const [re, c] of REGOLE) if (re.test(t)) return c; return m.categoria || 'altro'; };
 const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1], ['biennio', 'ogni 2 anni', 0.5]];
 const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
-const FASI = [['prima', 'Prima'], ['durante', 'Durante'], ['dopo', 'Dopo'], ['dettaglio', 'Dettaglio'], ['squadra', 'Squadra e furgone']];
-const STATI = [['da_usare', 'Da usare', 'warn'], ['in_lavorazione', 'In lavorazione', 'in'], ['pubblicato', 'Pubblicato', 'ok']];
-const statoOf = k => STATI.find(s => s[0] === k) || STATI[0];
-// valori INPS artigiani 2025: vanno aggiornati con quelli dell'anno dal commercialista
 const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20 };
-const MAX_FILE = 50 * 1024 * 1024;
 
 /* ---------- stato ---------- */
 const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], smista: {}, cantieri: {}, media: [], cfg: {} } };
-const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', soc: 'tutti', cantF: 'tutti', caricati: false, carico: '' };
+const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', cantF: 'tutti', caricati: false };
 const CFG = () => ({ ...CFG0, ...S.conti.cfg });
 
 const fatturato = x => n2(x.importoCons != null ? x.importoCons : x.importo != null ? x.importo : x.costo);
@@ -182,9 +177,8 @@ const ICON = {
   fissi: '<path d="M12 3v18M7 7h7.5a3 3 0 0 1 0 6H9.5a3 3 0 0 0 0 6H17"/>',
   cassa: '<path d="M3 7h18v12H3zM3 11h18M7 15h3"/>',
   cantieri: '<path d="M5 3h14v18H5zM12 3v18M5 12h14"/>',
-  social: '<path d="M4 6h3l2-2h6l2 2h3v13H4zM12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z"/>',
 };
-const TABS = [['home', 'Home'], ['giornata', 'Giornata'], ['cantieri', 'Cantieri'], ['spese', 'Spese'], ['fissi', 'Fissi'], ['cassa', 'Tasse'], ['social', 'Social']];
+const TABS = [['home', 'Home'], ['giornata', 'Giornata'], ['cantieri', 'Cantieri'], ['spese', 'Spese'], ['fissi', 'Fissi'], ['cassa', 'Tasse']];
 function setSync(t) { $('#sync').textContent = t; }
 const F = (label, inner) => `<label class="f"><span>${label}</span>${inner}</label>`;
 const inp = (name, value, extra = '') => `<input name="${name}" id="f_${name}" value="${esc(value)}" ${extra}>`;
@@ -653,37 +647,6 @@ function formImpostazioni() {
     });
 }
 
-/* ---------- Social ---------- */
-const isVideo = m => /^video\//.test(m.tipo || '') || /\.(mp4|mov|m4v|webm)$/i.test(m.nome || '');
-const vedibile = m => /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/)/i.test(m.tipo || '') || /\.(jpe?g|png|webp|gif|heic|mp4|mov|m4v|webm)$/i.test(m.nome || '');
-function tile(m, act, id) {
-  const media = !vedibile(m) ? `<span class="nopv">${esc(m.nome || 'file')}</span>`
-    : isVideo(m) ? `<video muted playsinline preload="metadata" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}"></video><span class="play">▶</span>`
-    : `<img alt="${esc(m.nome || '')}" loading="lazy" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}">`;
-  const st = m.stato ? statoOf(m.stato) : null;
-  return `<button class="tile" type="button" data-act="${act}" data-id="${esc(id)}">${media}${st ? `<span class="tag">${esc(st[1])}</span>` : ''}</button>`;
-}
-function vistaSocial() {
-  const tutti = [...S.conti.media].sort((a, b) => String(b.data || '').localeCompare(String(a.data || '')));
-  const L = UI.soc === 'tutti' ? tutti : tutti.filter(m => (m.stato || 'da_usare') === UI.soc);
-  const usati = new Set(S.conti.media.filter(m => m.bucket === 'file').map(m => m.path));
-  const dalDiario = lavoriTutti().flatMap(l => (l.all || []).filter(a => a.path && /^(image|video)\//.test(a.tipo || '') && !usati.has(a.path)).map(a => ({ ...a, bucket: 'file', lavoroId: l.key, data: l.data })));
-  const raw = dalDiario.filter(a => !vedibile(a)).length;
-  return `
-  <div class="hero">
-    <div class="lbl">Foto e video per i social</div>
-    <div class="kpis">${STATI.map(s => `<div class="kpi"><b>${tutti.filter(m => (m.stato || 'da_usare') === s[0]).length}</b><span>${s[1]}</span></div>`).join('')}</div>
-    <label class="btn tape" for="upMedia">${UI.carico ? esc(UI.carico) : '+ Carica foto e video'}</label>
-    <input type="file" id="upMedia" accept="image/*,video/*" multiple hidden>
-  </div>
-  ${seg('soc', UI.soc, [['tutti', 'Tutti'], ...STATI.map(s => [s[0], s[1]])])}
-  <div class="gal">${L.map(m => tile(m, 'media', m.id)).join('')}</div>
-  ${!L.length ? '<div class="empty">Nessun contenuto qui. Carica le foto prima e dopo dei cantieri: le ritrovi divise per cantiere e per stato.</div>' : ''}
-  <div class="small muted">Massimo 50 MB per file: i video lunghi vanno accorciati o esportati più leggeri (1080p).</div>
-  ${dalDiario.length ? `<details class="card" id="dalDiario"${UI.diarioAperto ? ' open' : ''}><summary><b>Foto dei cantieri dal Diario</b> <span class="muted">(${dalDiario.length})</span></summary>
-    <div class="small muted">Tocca una foto per aggiungerla ai contenuti social. Il file resta nel Diario, non viene copiato né cancellato.${raw ? ` ${raw} file sono RAW (.dng) e si vedono solo scaricandoli.` : ''}</div>
-    <div class="gal">${dalDiario.slice(0, 120).map((a, i) => tile(a, 'usaDiario', a.lavoroId + '|' + a.path)).join('')}</div></details>` : ''}`;
-}
 /* ---------- foto dello scontrino → spesa ---------- */
 const btnScontrino = cls => `<label class="btn tape ${cls}" role="button">${UI.leggo ? esc(UI.leggo) : '📷 Foto scontrino'}<input type="file" accept="image/*" id="upScontrino" hidden ${UI.leggo ? 'disabled' : ''}></label>`;
 async function fotoScontrino(file) {
@@ -714,41 +677,6 @@ async function fotoScontrino(file) {
   finally { UI.leggo = ''; render(); }
 }
 
-async function caricaMedia(files) {
-  const ok = [...files].filter(f => f.size <= MAX_FILE), tropi = files.length - ok.length;
-  if (tropi) toast(`${tropi} file superano 50 MB e non sono stati caricati`);
-  let i = 0;
-  for (const f of ok) {
-    i++; UI.carico = `Carico ${i} di ${ok.length}…`; render();
-    const ext = (f.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const path = `${S.owner}/${uuid()}.${ext}`;
-    const { error } = await sb.storage.from('social').upload(path, f, { contentType: f.type || 'application/octet-stream', upsert: false });
-    if (error) { console.warn(error); toast(`Non riesco a caricare ${f.name}`); continue; }
-    await salva('media', null, { bucket: 'social', path, nome: f.name, tipo: f.type || '', size: f.size, data: TODAY, fase: '', stato: 'da_usare', lavoroId: '', nota: '' });
-  }
-  UI.carico = ''; render();
-  if (ok.length) toast(ok.length === 1 ? 'File caricato' : `${ok.length} file caricati`);
-}
-async function linkDownload(m) {
-  const { data } = await sb.storage.from(m.bucket).createSignedUrl(m.path, 3600, { download: m.nome || true });
-  return data?.signedUrl || '';
-}
-async function formMedia(id) {
-  const m = S.conti.media.find(x => x.id === id); if (!m) return;
-  const prev = !vedibile(m) ? `<div class="notice">Questo file non ha anteprima nel browser: scaricalo per vederlo.</div>`
-    : isVideo(m) ? `<video class="preview" controls playsinline data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}"></video>`
-    : `<img class="preview" alt="" data-src-bucket="${esc(m.bucket)}" data-src-path="${esc(m.path)}">`;
-  openSheet(m.nome || 'Contenuto', `${prev}
-    <div class="grid2">${F('Stato', sel('stato', STATI.map(s => [s[0], s[1]]), m.stato || 'da_usare'))}${F('Momento', sel('fase', [['', '—'], ...FASI], m.fase))}</div>
-    ${F('Cantiere', sel('lavoroId', opzioniLavori(), m.lavoroId))}
-    ${F('Idea per il post', `<textarea name="nota" id="f_nota" placeholder="es. Prima e dopo: sostituzione finestre in PVC, posa con nastri">${esc(m.nota || '')}</textarea>`)}
-    <a class="btn" id="dlLink" href="#" target="_blank" rel="noopener">Scarica il file</a>
-    ${m.bucket === 'file' ? '<div class="small muted">Il file è nel Diario di Posa: «Togli» lo toglie solo da questa lista.</div>' : ''}`,
-    `<button class="btn bad" type="button" data-act="delMedia" data-id="${esc(m.id)}">${m.bucket === 'file' ? 'Togli' : 'Elimina'}</button><button class="btn dark" type="submit">Salva</button>`,
-    async fd => { await salva('media', m.id, { ...stripId(m), stato: fd.get('stato'), fase: fd.get('fase') || '', lavoroId: fd.get('lavoroId') || '', nota: String(fd.get('nota') || '').trim() }); toast('Salvato'); });
-  const u = await linkDownload(m); const a = $('#dlLink'); if (a && u) a.href = u;
-}
-
 /* ---------- accesso ---------- */
 function vistaLogin() {
   return `<section class="card login"><h3>Accedi</h3><div class="small muted">Usa le stesse credenziali del Diario di Posa.</div>
@@ -766,7 +694,7 @@ function render() {
   if (!logged) { main.innerHTML = vistaLogin(); return; }
   if (!UI.caricati) { main.innerHTML = '<div class="empty">Leggo i dati…</div>'; return; }
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button class="tab" type="button" data-act="tab" data-arg="${k}" aria-current="${k === UI.tab}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>${l}</button>`).join('');
-  const V = { home: vistaHome, giornata: vistaGiornata, cantieri: vistaCantieri, spese: vistaSpese, fissi: vistaFissi, cassa: vistaCassa, social: vistaSocial }[UI.tab] || vistaHome;
+  const V = { home: vistaHome, giornata: vistaGiornata, cantieri: vistaCantieri, spese: vistaSpese, fissi: vistaFissi, cassa: vistaCassa }[UI.tab] || vistaHome;
   main.innerHTML = V();
   riempiAnteprime();
 }
@@ -782,7 +710,6 @@ document.addEventListener('click', async e => {
     case 'anno': UI.anno = String(+UI.anno + +arg); render(); break;
     case 'spesePer': UI.spesePer = arg; render(); break;
     case 'cassaPer': UI.cassaPer = arg; render(); break;
-    case 'soc': UI.soc = arg; render(); break;
     case 'cantF': UI.cantF = arg; render(); break;
     case 'addRiga': { const box = $(arg === 'mat' ? '#rMat' : '#rMan'); box.insertAdjacentHTML('beforeend', arg === 'mat' ? rigaMat() : rigaMan()); box.lastElementChild.querySelector('input').focus(); break; }
     case 'delRiga': b.closest('.riga')?.remove(); break;
@@ -800,14 +727,6 @@ document.addEventListener('click', async e => {
     case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
     case 'impostazioni': formImpostazioni(); break;
     case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0 }); closeSheet(); toast('Valori di partenza ripristinati'); break;
-    case 'media': formMedia(id); break;
-    case 'usaDiario': { const [lavoroId, path] = id.split('|'); const l = lavoroDi(lavoroId); const a = (l?.all || []).find(x => x.path === path); if (!a) break; await salva('media', null, { bucket: 'file', path, nome: a.nome || '', tipo: a.tipo || '', size: 0, data: l.data, fase: '', stato: 'da_usare', lavoroId, nota: '' }); toast('Aggiunta ai contenuti'); break; }
-    case 'delMedia': {
-      const m = S.conti.media.find(x => x.id === id); if (!m) break;
-      if (m.bucket === 'social') { const { error } = await sb.storage.from('social').remove([m.path]); if (error) { toast('Non riesco a eliminare il file'); break; } }
-      if (await elimina('media', id)) { closeSheet(); toast(m.bucket === 'social' ? 'File eliminato' : 'Tolto dai contenuti'); }
-      break;
-    }
   }
 });
 document.addEventListener('submit', async e => {
@@ -821,10 +740,8 @@ document.addEventListener('submit', async e => {
   if (await salva('spese', null, d)) toast(`Spesa di ${eur(importo)} aggiunta in ${catNome(d.categoria)}`);
 });
 document.addEventListener('change', e => {
-  if (e.target.id === 'upMedia' && e.target.files.length) caricaMedia(e.target.files);
   if (e.target.id === 'upScontrino' && e.target.files.length) { const f = e.target.files[0]; e.target.value = ''; fotoScontrino(f); }
 });
-document.addEventListener('toggle', e => { if (e.target.id === 'dalDiario') UI.diarioAperto = e.target.open; }, true);
 document.addEventListener('submit', async e => {
   if (e.target.id !== 'loginForm') return;
   e.preventDefault();
