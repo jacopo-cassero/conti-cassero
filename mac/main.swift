@@ -84,7 +84,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard ProcessInfo.processInfo.environment["CONTI_PROVA"] != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            let js = "const r = await fetch(window.CONTI_CONFIG.supabaseUrl + '/auth/v1/settings', {headers:{apikey: window.CONTI_CONFIG.supabaseAnonKey}}).then(x => 'database ' + x.status).catch(e => 'database errore ' + e); return r + ' | supabase ' + (typeof window.supabase) + ' | ' + document.querySelector('main').innerText.slice(0, 600).split(String.fromCharCode(10)).join(' · ');"
+            let js = ProcessInfo.processInfo.environment["CONTI_PROVA_JS"] ?? "const r = await fetch(window.CONTI_CONFIG.supabaseUrl + '/auth/v1/settings', {headers:{apikey: window.CONTI_CONFIG.supabaseAnonKey}}).then(x => 'database ' + x.status).catch(e => 'database errore ' + e); return r + ' | supabase ' + (typeof window.supabase) + ' | ' + document.querySelector('main').innerText.slice(0, 600).split(String.fromCharCode(10)).join(' · ');"
             webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { res in
                 switch res {
                 case .success(let v): print("PROVA:", v as? String ?? "")

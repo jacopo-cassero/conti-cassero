@@ -6,7 +6,7 @@ APP="mac/Conti Cassero.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web/icone"
 swiftc -O -o "$APP/Contents/MacOS/ContiCassero" mac/main.swift -framework Cocoa -framework WebKit -framework UniformTypeIdentifiers
-cp index.html app.js styles.css config.js manifest.webmanifest "$APP/Contents/Resources/web/"
+cp index.html app.js scontrino.js styles.css config.js manifest.webmanifest "$APP/Contents/Resources/web/"
 cp icone/* "$APP/Contents/Resources/web/icone/"
 # icona: logo su piastra arancione (rigenerabile con: swift mac/icona.swift icone/icona-512.png icone/icona-mac-1024.png)
 SET=$(mktemp -d)/Conti.iconset; mkdir -p "$SET"
