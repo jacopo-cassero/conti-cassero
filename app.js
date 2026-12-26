@@ -1,6 +1,8 @@
 // Conti Cassero: spese, costi fissi, tasse del forfettario, costo della giornata, foto e video per i social.
 // Legge i dati del Diario di Posa (tabella records) senza mai modificarli; scrive solo in conti_records e nel bucket "social".
 
+import { preparaFoto, leggiTesto, datiScontrino } from './scontrino.js';
+
 const CFGC = window.CONTI_CONFIG || {};
 const sb = window.supabase.createClient(CFGC.supabaseUrl, CFGC.supabaseAnonKey);
 
@@ -226,7 +228,7 @@ function vistaGiornata() {
     <div class="list">${L.map(l => `<div class="item"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v">${eur(l.imp / durata(l))}</span><span class="s">${esc(l.descr.slice(0, 80))}${durata(l) > 1 ? ` · ${durata(l)} giorni, ${eur0(l.imp)} in tutto` : ''}</span></div>`).join('') || '<div class="small muted">Nessun lavoro in questa data.</div>'}</div>
   </section>
   <section class="card">
-    <div class="row between"><h3>Spese del giorno</h3><button class="btn sm tape" type="button" data-act="spesa" data-arg="${d}">+ Spesa</button></div>
+    <div class="row between"><h3>Spese del giorno</h3><div class="row">${btnScontrino('sm')}<button class="btn sm" type="button" data-act="spesa" data-arg="${d}">+ Spesa</button></div></div>
     <div class="list">${sp.map(rigaSpesa).join('') || '<div class="small muted">Nessuna spesa registrata.</div>'}</div>
   </section>
   <section class="card">
@@ -266,7 +268,7 @@ function apriCantiere(key) {
 /* ---------- Spese ---------- */
 function rigaSpesa(s) {
   const l = s.lavoroId ? lavoroDi(s.lavoroId) : null;
-  return `<button class="item" type="button" data-act="${s.fonte === 'diario' ? 'smista' : 'spesa'}" data-id="${esc(s.id)}"><span class="t">${esc(s.fornitore || s.descrizione || catNome(s.categoria))}</span><span class="v">${eur(s.importo)}</span><span class="s">${breve(s.data)} · ${esc(catNome(s.categoria))}${l ? ' · ' + esc(l.nome) : ''}${s.fissoId ? ' · costo fisso' : ''}${s.fonte === 'diario' ? ' · <span class="chip">Diario</span>' : ''}</span></button>`;
+  return `<button class="item" type="button" data-act="${s.fonte === 'diario' ? 'smista' : 'spesa'}" data-id="${esc(s.id)}"><span class="t">${esc(s.fornitore || s.descrizione || catNome(s.categoria))}</span><span class="v">${eur(s.importo)}</span><span class="s">${breve(s.data)} · ${esc(catNome(s.categoria))}${l ? ' · ' + esc(l.nome) : ''}${s.fissoId ? ' · costo fisso' : ''}${s.foto ? ' · 🧾' : ''}${s.fonte === 'diario' ? ' · <span class="chip">Diario</span>' : ''}</span></button>`;
 }
 function vistaSpese() {
   const anno = UI.spesePer === 'anno';
@@ -284,7 +286,7 @@ function vistaSpese() {
     <div class="big num">${eur0(tot)}</div>
     <div class="kpis"><div class="kpi"><b>${L.length}</b><span>Movimenti</span></div><div class="kpi"><b>${ricavi ? pct(tot / ricavi) : '—'}</b><span>Rispetto all'incassato</span></div></div>
   </div>
-  <button class="btn tape" type="button" data-act="spesa">+ Registra una spesa</button>
+  <div class="grid2">${btnScontrino('')}<button class="btn" type="button" data-act="spesa">+ Spesa a mano</button></div>
   ${perCat.length ? `<section class="card"><h3>Dove vanno i soldi</h3><div class="bars">${perCat.map(([n, v]) => `<div class="bar"><span>${esc(n)}</span><span class="tr"><i style="width:${(v / max * 100).toFixed(1)}%"></i></span><span class="num">${eur0(v)}</span></div>`).join('')}</div></section>` : ''}
   <section class="card"><h3>Movimenti</h3><div class="list">${L.map(rigaSpesa).join('') || '<div class="small muted">Nessuna spesa in questo periodo.</div>'}</div>
   <div class="small muted">Le spese segnate «Diario» vengono dal Diario di Posa: qui puoi cambiare la categoria o collegarle a un cantiere, senza modificarle là.</div></section>`;
@@ -294,14 +296,16 @@ function formSpesa(id, preset = {}) {
   const s = x || { data: UI.tab === 'giornata' ? UI.day : TODAY, importo: '', categoria: 'materiale', fornitore: '', descrizione: '', lavoroId: '', fissoId: '', ...preset };
   const fis = [['', '— no, è una spesa variabile —'], ...S.conti.fissi.map(f => [f.id, f.nome])];
   openSheet(x ? 'Modifica spesa' : 'Nuova spesa', `
-    <div class="grid2">${F('Data', inp('data', s.data, 'type="date" required'))}${F('Importo €', inp('importo', s.importo, 'inputmode="decimal" required placeholder="0,00"'))}</div>
+    ${s.letto ? '<div class="notice in">Letta dalla foto dello scontrino: controlla importo, data e categoria, poi premi Salva.</div>' : ''}
+    ${s.foto ? `<a class="scontrino" href="#" data-act="fotoScontrino" data-arg="${esc(s.foto)}"><img alt="Foto dello scontrino" data-src-bucket="social" data-src-path="${esc(s.foto)}"></a>` : ''}
+    <div class="grid2">${F('Data', inp('data', s.data, 'type="date" required'))}${F('Importo €', inp('importo', s.importo === '' || s.importo == null ? '' : n2(s.importo).toFixed(2).replace('.', ','), 'inputmode="decimal" required placeholder="0,00"'))}</div>
     ${F('Categoria', sel('categoria', CAT, s.categoria))}
     <div class="grid2">${F('Fornitore', inp('fornitore', s.fornitore, 'placeholder="es. Würth, Eni, bar"'))}${F('Descrizione', inp('descrizione', s.descrizione))}</div>
     ${F('Cantiere', sel('lavoroId', opzioniLavori(s.data), s.lavoroId))}
     ${S.conti.fissi.length ? F('È il pagamento di un costo fisso?', sel('fissoId', fis, s.fissoId)) : ''}`,
     `${x ? '<button class="btn bad" type="button" data-act="delSpesa" data-id="' + esc(x.id) + '">Elimina</button>' : ''}<button class="btn dark" type="submit">Salva</button>`,
     async fd => {
-      const d = { data: fd.get('data') || TODAY, importo: n2(fd.get('importo')), categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: String(fd.get('descrizione') || '').trim(), lavoroId: fd.get('lavoroId') || '', fissoId: fd.get('fissoId') || '' };
+      const d = { ...(x ? stripId(x) : {}), letto: false, data: fd.get('data') || TODAY, importo: n2(fd.get('importo')), categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: String(fd.get('descrizione') || '').trim(), lavoroId: fd.get('lavoroId') || '', fissoId: fd.get('fissoId') || '' };
       if (!d.importo) { toast("Scrivi l'importo"); return false; }
       await salva('spese', x?.id, d); toast('Spesa salvata');
     });
@@ -462,6 +466,36 @@ function vistaSocial() {
     <div class="small muted">Tocca una foto per aggiungerla ai contenuti social. Il file resta nel Diario, non viene copiato né cancellato.${raw ? ` ${raw} file sono RAW (.dng) e si vedono solo scaricandoli.` : ''}</div>
     <div class="gal">${dalDiario.slice(0, 120).map((a, i) => tile(a, 'usaDiario', a.lavoroId + '|' + a.path)).join('')}</div></details>` : ''}`;
 }
+/* ---------- foto dello scontrino → spesa ---------- */
+const btnScontrino = cls => `<label class="btn tape ${cls}" role="button">${UI.leggo ? esc(UI.leggo) : '📷 Foto scontrino'}<input type="file" accept="image/*" id="upScontrino" hidden ${UI.leggo ? 'disabled' : ''}></label>`;
+async function fotoScontrino(file) {
+  if (UI.leggo) return;
+  const passo = t => { UI.leggo = t; render(); };
+  passo('Preparo la foto…');
+  let id = null;
+  try {
+    const { foto, perLettura } = await preparaFoto(file);
+    const path = `${S.owner}/scontrini/${uuid()}.jpg`;
+    const su = sb.storage.from('social').upload(path, foto, { contentType: 'image/jpeg', upsert: false });
+    passo('Leggo lo scontrino…');
+    let testo = '';
+    try { testo = await leggiTesto(perLettura, p => { const t = `Leggo… ${Math.round(p * 100)}%`; if (UI.leggo !== t) passo(t); }); }
+    catch (e) { console.warn(e); toast('Non riesco a leggere lo scontrino: scrivi tu i dati'); }
+    const { error } = await su;
+    if (error) { console.warn(error); toast('Foto non caricata: controlla la connessione'); }
+    const d = datiScontrino(testo, TODAY);
+    // se quel giorno c'è un solo cantiere, la spesa va su quello
+    const delGiorno = lavoriTutti().filter(l => l.data <= d.data && l.fine >= d.data);
+    const spesa = { data: d.data, importo: d.importo || '', categoria: d.categoria, fornitore: d.fornitore, descrizione: 'Scontrino',
+      lavoroId: delGiorno.length === 1 ? delGiorno[0].key : '', fissoId: '', foto: error ? '' : path, letto: true, testo: testo.slice(0, 3000) };
+    UI.leggo = '';
+    if (d.importo) { id = await salva('spese', null, spesa); if (id) toast(`Spesa di ${eur(d.importo)} registrata in ${catNome(d.categoria)}`); }
+    else toast("Non trovo il totale: scrivilo tu");
+    formSpesa(id, id ? {} : spesa);
+  } catch (e) { console.warn(e); toast('Foto non valida'); }
+  finally { UI.leggo = ''; render(); }
+}
+
 async function caricaMedia(files) {
   const ok = [...files].filter(f => f.size <= MAX_FILE), tropi = files.length - ok.length;
   if (tropi) toast(`${tropi} file superano 50 MB e non sono stati caricati`);
@@ -536,7 +570,8 @@ document.addEventListener('click', async e => {
     case 'spesaCantiere': { const l = lavoroDi(arg); formSpesa(null, { lavoroId: arg, data: l?.data || TODAY }); break; }
     case 'smista': formSmista(id); break;
     case 'cantiere': apriCantiere(arg); break;
-    case 'delSpesa': if (await elimina('spese', id)) { closeSheet(); toast('Spesa eliminata'); } break;
+    case 'delSpesa': { const f = S.conti.spese.find(x => x.id === id)?.foto; if (await elimina('spese', id)) { if (f) sb.storage.from('social').remove([f]); closeSheet(); toast('Spesa eliminata'); } break; }
+    case 'fotoScontrino': { e.preventDefault(); const im = b.querySelector('img'); if (im?.src) window.open(im.src, '_blank'); break; }
     case 'fisso': formFisso(id); break;
     case 'fissoSug': { const s = suggerimentiFissi()[+arg]; if (s) formFisso(null, { nome: s[0], freq: s[1], categoria: s[2], scadenza: s[3] || '' }); break; }
     case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
@@ -552,7 +587,10 @@ document.addEventListener('click', async e => {
     }
   }
 });
-document.addEventListener('change', e => { if (e.target.id === 'upMedia' && e.target.files.length) caricaMedia(e.target.files); });
+document.addEventListener('change', e => {
+  if (e.target.id === 'upMedia' && e.target.files.length) caricaMedia(e.target.files);
+  if (e.target.id === 'upScontrino' && e.target.files.length) { const f = e.target.files[0]; e.target.value = ''; fotoScontrino(f); }
+});
 document.addEventListener('toggle', e => { if (e.target.id === 'dalDiario') UI.diarioAperto = e.target.open; }, true);
 document.addEventListener('submit', async e => {
   if (e.target.id !== 'loginForm') return;
