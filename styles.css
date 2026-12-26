@@ -212,3 +212,6 @@ table.tt tr.cur td{font-weight:700}
 .hero .small .pos{color:#8FE0B0} .hero .small .neg{color:#FF9A8F} .hero .kpi .pos{color:#8FE0B0} .hero .kpi .neg{color:#FF9A8F}
 @media print{.top,.tabs,.noprint,.seg,.nav button,.btn{display:none!important}body{background:#fff}main{padding:0}.hero{color:#000;background:#fff;border:1px solid #ccc}.card{break-inside:avoid}}
 .cal-leg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:.78rem;color:var(--muted)}.cal-leg b{font-family:var(--f-mono)}
+/* trasferta: i km sul posto si vedono solo con la casella spuntata */
+.kmloc{display:none;gap:6px}
+.trasf:has(input:checked) ~ .kmloc{display:grid}

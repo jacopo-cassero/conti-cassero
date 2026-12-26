@@ -32,19 +32,23 @@ let toastT = 0;
 function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2800); }
 
 /* ---------- regole di dominio ---------- */
-const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['assicurazioni', 'Assicurazioni'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['altro', 'Altro']];
+const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['assicurazioni', 'Assicurazioni'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['tasse', 'Tasse e INPS pagati (F24)'], ['altro', 'Altro']];
 const catNome = k => (CAT.find(c => c[0] === k) || CAT[CAT.length - 1])[1];
 // smistamento automatico delle spese del Diario segnate "altro"
 const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti'], [/autostr|telepass|pedagg|parchegg|park/i, 'pedaggi'], [/gasolio|diesel|benzin|carbur|eni\b|q8|ip\b|tamoil/i, 'carburante'], [/tagliand|gomm|revision|bollo|assicur|meccanic|carrozz/i, 'furgone']];
 const autoCat = m => { if (m.categoria && m.categoria !== 'altro') return m.categoria; const t = `${m.descrizione || ''} ${m.fornitore || ''}`; for (const [re, c] of REGOLE) if (re.test(t)) return c; return m.categoria || 'altro'; };
 const FREQ = [['mese', 'al mese', 12], ['trimestre', 'a trimestre', 4], ['semestre', 'a semestre', 2], ['anno', "all'anno", 1], ['biennio', 'ogni 2 anni', 0.5]];
 const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
-const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20 };
+const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20, inizio: '2027-01-01', saldoIniziale: null };
 
 /* ---------- stato ---------- */
 const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], smista: {}, cantieri: {}, media: [], cfg: {} } };
 const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', cantF: 'tutti', repPer: 'mese', repRef: TODAY, caricati: false };
 const CFG = () => ({ ...CFG0, ...S.conti.cfg });
+// i conti partono da questa data: prima è tutto a zero
+const INIZIO = () => CFG().inizio || CFG0.inizio;
+// le tasse pagate con F24 escono dal conto, ma nei costi ci sono già come stima: non si contano due volte
+const nonTasse = arr => arr.filter(s => s.categoria !== 'tasse');
 
 const fatturato = x => n2(x.importoCons != null ? x.importoCons : x.importo != null ? x.importo : x.costo);
 // calcoli tenuti in memoria fino al prossimo disegno della pagina
@@ -55,7 +59,7 @@ function _lavoriTutti() {
   const extra = x => ({ ind: String(x.indirizzo || ''), ore: n2(x.ore), mat: Array.isArray(x.materiali) ? x.materiali : [], gf: Array.isArray(x.giorniFatti) ? x.giorniFatti : [], sf: !!x.soloFeriali });
   const L = S.diario.lavori.map(x => ({ key: 'lavori:' + x.id, data: x.data, fine: x.dataFine && x.dataFine > x.data ? x.dataFine : x.data, nome: x.cliente || '', descr: String(x.installato || x.riferimento || x.note || ''), imp: fatturato(x), amm: x.amm || 'da_cons', all: x.allegati || [], ...extra(x) }));
   const I = S.diario.interventi.filter(i => i.stato !== 'annullato').map(x => { const d = x.dataProg || x.data; return { key: 'interventi:' + x.id, data: d, fine: d, nome: x.cliente || '', descr: String(x.descrizione || ''), imp: fatturato(x), amm: x.amm || 'da_cons', all: x.allegati || [], ...extra(x), gf: [] }; });
-  return [...L, ...I].filter(x => x.data).sort((a, b) => b.data.localeCompare(a.data));
+  return [...L, ...I].filter(x => x.data && x.data >= INIZIO()).sort((a, b) => b.data.localeCompare(a.data));
 }
 // giorni lavorati davvero: quelli segnati nel Diario, altrimenti dall'inizio alla fine (senza sabato e domenica se «solo feriali»)
 const lavoraIl = (l, d) => l.data <= d && l.fine >= d && (l.gf?.length ? l.gf.includes(d) : !l.sf || ![0, 6].includes(pd(d).getDay()));
@@ -74,13 +78,13 @@ function _tutteSpese() {
     const o = S.conti.smista[m.id] || {};
     return { id: m.id, data: m.data, importo: n2(m.importo), categoria: o.categoria || autoCat(m), descrizione: m.descrizione || (m.righe?.length ? m.righe.length + ' articoli' : ''), fornitore: m.fornitore || '', lavoroId: o.lavoroId || '', fissoId: o.fissoId || '', fonte: 'diario' };
   });
-  return [...a, ...b].filter(x => x.data).sort((x, y) => y.data.localeCompare(x.data));
+  return [...a, ...b].filter(x => x.data && x.data >= INIZIO()).sort((x, y) => y.data.localeCompare(x.data));
 }
 const variabili = arr => arr.filter(s => !s.fissoId);
 
 function incassato(da, a) {
   const L = lavoriTutti().filter(l => l.amm === 'pag' && l.data >= da && l.data <= a);
-  const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && m.data >= da && m.data <= a);
+  const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && m.data >= da && m.data <= a && m.data >= INIZIO());
   return sum(L, l => l.imp) + sum(E, m => m.importo);
 }
 
@@ -132,6 +136,8 @@ async function carica() {
       else if (K[r.kind]) K[r.kind].push({ id: r.id, ...r.data });
     }
     S.diario = D; S.conti = K; UI.caricati = true;
+    // prima della partenza si apre già sul primo mese dei conti
+    if (!UI.partito) { UI.partito = true; const d0 = INIZIO(); if (TODAY < d0) { UI.day = d0; UI.mese = d0.slice(0, 7); UI.anno = d0.slice(0, 4); UI.repRef = d0; } }
     setSync('');
   } catch (e) { console.warn(e); setSync('Non collegato'); toast('Non riesco a leggere i dati. Controlla la connessione.'); }
   render();
@@ -285,10 +291,62 @@ function ultimiIncassi() {
     <div class="list">${L.map(l => { const c = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · incassato ${eur0(l.imp)} · costi e tasse ${eur0(c.costi)}${!c.km ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('')}</div>
     <button class="btn sm" type="button" data-act="tab" data-arg="cantieri">Tutti i cantieri</button></section>`;
 }
+// soldi sul conto: saldo di partenza + incassi − tutto quello che hai pagato (materiale compreso, quando lo compri)
+function contoBanca() {
+  const c = CFG(), da = INIZIO(), a = TODAY, s0 = c.saldoIniziale;
+  const inc = a >= da ? incassato(da, a) : 0;
+  const sp = tutteSpese().filter(s => s.data <= a);
+  const matSp = sp.filter(s => s.categoria === 'materiale');
+  const mat = sum(matSp, s => s.importo), f24 = sum(sp.filter(s => s.categoria === 'tasse'), s => s.importo);
+  const altre = sum(sp, s => s.importo) - mat - f24;
+  // materiale per il magazzino (non collegato a un cantiere) e quanto ne hai già usato nei cantieri, al prezzo pagato
+  const perMag = sum(matSp.filter(s => !s.lavoroId), s => s.importo);
+  const usato = sum(lavoriTutti().filter(l => l.data <= a), l => contoCantiere(l).mat);
+  // tasse maturate nell'anno: imposta e INPS sull'incassato + la parte dei contributi fissi dei giorni passati, meno gli F24 già pagati
+  const y = (a >= da ? a : da).slice(0, 4), d1 = (y + '-01-01' > da ? y + '-01-01' : da);
+  const giorni = a >= d1 ? daysBetween(d1, a) + 1 : 0;
+  const mat_tx = a >= da ? tVar(incassato(y + '-01-01', a)) + tasse(0).fissi * giorni / 365 : 0;
+  const f24y = sum(sp.filter(s => s.categoria === 'tasse' && s.data.startsWith(y)), s => s.importo);
+  const tx = Math.max(0, mat_tx - f24y);
+  const saldo = n2(s0) + inc - mat - altre - f24;
+  return { s0, inc, mat, f24, altre, perMag, usato, mag: Math.max(0, perMag - usato), maturate: mat_tx, f24y, tx, saldo, liberi: saldo - tx, y, partito: a >= da };
+}
+function cardConto() {
+  const b = contoBanca(), d0 = fmtData(INIZIO());
+  if (b.s0 == null) return `<section class="card"><h3>Il tuo conto</h3>
+    <div class="notice in">I conti partono dal <b>${d0}</b>: quello che c'è prima non si conta. Quel giorno scrivi quanto hai sul conto e da lì l'app ti dice quanto dovresti avere, togliendo il materiale e le spese.</div>
+    <button class="btn dark" type="button" data-act="saldo">Scrivi il saldo del conto al ${d0}</button></section>`;
+  const r = (t, v, n, cls = '') => `<tr${cls ? ` class="${cls}"` : ''}><td>${t}${n ? `<small>${n}</small>` : ''}</td><td class="num">${v}</td></tr>`;
+  return `<section class="card"><div class="row between"><h3>Il tuo conto</h3><button class="linkbtn" type="button" data-act="saldo">Cambia saldo</button></div>
+    ${b.partito ? '' : `<div class="notice in">I conti partono dal <b>${d0}</b>.</div>`}
+    <table class="tt"><tbody>
+    ${r(`Saldo al ${d0}`, eur0(b.s0))}
+    ${r('+ Incassato', eur0(b.inc), 'lavori segnati «Incassato» nel Diario')}
+    ${r('− Materiale comprato', b.mat ? eur0(-b.mat) : '—', 'tutto quello che hai pagato, anche quello ancora in magazzino')}
+    ${r('− Altre spese', b.altre ? eur0(-b.altre) : '—', 'carburante, pasti, furgone, costi fissi pagati…')}
+    ${b.f24 ? r('− Tasse e INPS pagati', eur0(-b.f24), 'F24 registrati come spesa') : ''}
+    </tbody><tfoot>${r('Sul conto dovresti avere', `<span class="${b.saldo < 0 ? 'neg' : ''}">${eur0(b.saldo)}</span>`)}
+    ${b.partito ? r(`Da tenere da parte per tasse e INPS ${b.y}`, b.tx ? eur0(-b.tx) : '—', `maturate finora ${eur0(b.maturate)}${b.f24y ? `, già pagati con F24 ${eur0(b.f24y)}` : ''} · stima`, 'sub') : ''}
+    ${b.partito ? r('Davvero tuoi', `<span class="${b.liberi < 0 ? 'neg' : 'pos'}">${eur0(b.liberi)}</span>`) : ''}</tfoot></table>
+    ${b.perMag ? `<div class="small muted">Materiale per il magazzino: comprato ${eur0(b.perMag)}, usato nei cantieri ${eur0(b.usato)}${b.mag ? `, in magazzino restano circa <b>${eur0(b.mag)}</b>` : ''}. Ogni cantiere paga solo il materiale che ha usato, al prezzo che l'hai pagato.</div>` : '<div class="small muted">Ogni cantiere paga solo il materiale che ha usato, al prezzo che l\'hai pagato.</div>'}
+  </section>`;
+}
+function formSaldo() {
+  const c = CFG();
+  openSheet('Saldo del conto', `
+    <div class="small muted">Quanto c'era sul conto dell'attività il giorno in cui partono i conti. Da lì l'app aggiunge gli incassi e toglie le spese.</div>
+    <div class="grid2">${F('Data di partenza', inp('inizio', INIZIO(), 'type="date" required'))}${F('Saldo quel giorno €', inp('saldoIniziale', c.saldoIniziale == null ? '' : n2(c.saldoIniziale).toFixed(2).replace('.', ','), 'inputmode="decimal" placeholder="0,00"'))}</div>`,
+    '<button class="btn dark" type="submit">Salva</button>',
+    async fd => {
+      const v = String(fd.get('saldoIniziale') || '').trim();
+      await salva('cfg', 'impostazioni', { ...S.conti.cfg, inizio: fd.get('inizio') || CFG0.inizio, saldoIniziale: v === '' ? null : n2(v) }); toast('Saldo salvato');
+    });
+}
 function vistaHome() {
   const y = UI.anno, g = graficoAnno(y), saldo = g.te - g.tu;
   return `
   ${quickSpesa()}
+  ${cardConto()}
   <section class="card"><div class="row between"><h3>Entrate e uscite</h3>${nav('anno', y)}</div>
     <div class="kpis light"><div class="kpi"><b class="pos">${eur0(g.te)}</b><span>Entrate</span></div><div class="kpi"><b class="neg">${eur0(g.tu)}</b><span>Uscite</span></div><div class="kpi"><b>${eur0(saldo)}</b><span>Differenza</span></div></div>
     ${g.svg}
@@ -301,7 +359,7 @@ function vistaHome() {
 
 /* ---------- Giornata ---------- */
 /* ---------- conti per giorno e per periodo (li usano calendario e report) ---------- */
-const speseDelGiorno = () => memo('spDate', () => { const M = new Map(); for (const s of variabili(tutteSpese())) { if (!M.has(s.data)) M.set(s.data, []); M.get(s.data).push(s); } return M; });
+const speseDelGiorno = () => memo('spDate', () => { const M = new Map(); for (const s of nonTasse(variabili(tutteSpese()))) { if (!M.has(s.data)) M.set(s.data, []); M.get(s.data).push(s); } return M; });
 function contoGiorno(d) {
   return memo('g:' + d, () => {
     const L = lavoriTutti().filter(l => lavoraIl(l, d)), CC = L.map(contoCantiere);
@@ -319,7 +377,7 @@ function contoGiorno(d) {
   });
 }
 // primo giorno con dati: prima di allora non si contano nemmeno i costi fissi
-const inizioDati = () => memo('inizio', () => [...lavoriTutti().map(l => l.data), ...tutteSpese().map(s => s.data)].filter(Boolean).sort()[0] || TODAY);
+const inizioDati = () => INIZIO();
 function contoPeriodo(da, a) {
   return memo(`p:${da}:${a}`, () => {
     const fine = a > TODAY ? TODAY : a, da2 = da < inizioDati() ? inizioDati() : da;
@@ -507,22 +565,24 @@ function kmNoti(l) {
 const contoCantiere = l => memo('cc:' + l.key, () => _contoCantiere(l));
 function _contoCantiere(l) {
   const x = S.conti.cantieri[l.key] || {}, gg = giorniDi(l), P = prezziMateriale();
-  const km = n2(x.km), viaggi = x.viaggi === '' || x.viaggi == null ? gg : n2(x.viaggi);
-  const kmTot = km * 2 * viaggi, viaggio = kmTot * euroKm();
+  // di solito si parte ogni giorno da casa; in trasferta fuori regione si va e si torna una volta e si gira dall'alloggio
+  const trasf = !!x.trasferta, kmLoc = trasf ? n2(x.kmLoc) : 0;
+  const km = n2(x.km), viaggi = x.viaggi === '' || x.viaggi == null ? (trasf ? 1 : gg) : n2(x.viaggi);
+  const kmTot = km * 2 * viaggi + kmLoc * 2 * gg, viaggio = kmTot * euroKm();
   const matD = l.mat.filter(m => m && m.nome).map(m => { const k = normNome(m.nome), pr = x.prezzi && x.prezzi[k] != null ? x.prezzi[k] : P.get(k); return { nome: m.nome, k, qta: n2(m.qta) || 1, prezzo: pr == null ? null : n2(pr) }; });
   const matX = (x.materiale || []).map(m => ({ nome: m.nome || '', qta: n2(m.qta) || 1, prezzo: n2(m.prezzo) }));
   const mat = sum([...matD, ...matX], m => m.qta * (m.prezzo || 0));
   const man = (x.manodopera || []).map(m => ({ chi: m.chi || '', ore: n2(m.ore), euroOra: n2(m.euroOra) }));
   const manTot = sum(man, m => m.ore * m.euroOra);
   // se i km sono scritti, il carburante è già nei viaggi: gli scontrini di gasolio collegati non si contano due volte
-  const coll = variabili(tutteSpese().filter(s => s.lavoroId === l.key));
+  const coll = nonTasse(variabili(tutteSpese().filter(s => s.lavoroId === l.key)));
   const contate = km ? coll.filter(s => s.categoria !== 'carburante') : coll;
   const sp = sum(contate, s => s.importo);
   const fis = gg * fissoGiorno();
   const tx = l.imp * marginale(incassato(l.data.slice(0, 4) + '-01-01', l.data));
   const diretti = viaggio + mat + manTot + sp, costi = diretti + fis + tx;
   const ore = l.ore || gg * 8;
-  return { x, gg, km, viaggi, kmTot, viaggio, matD, matX, mat, senzaPrezzo: matD.filter(m => m.prezzo == null).length, man, manTot, coll, sp, carbFuori: coll.length - contate.length, fis, tx, diretti, costi, mar: l.imp - costi, ore, oreStimate: !l.ore };
+  return { x, gg, trasf, kmLoc, km, viaggi, kmTot, viaggio, matD, matX, mat, senzaPrezzo: matD.filter(m => m.prezzo == null).length, man, manTot, coll, sp, carbFuori: coll.length - contate.length, fis, tx, diretti, costi, mar: l.imp - costi, ore, oreStimate: !l.ore };
 }
 const incassatoL = l => l.amm === 'pag';
 function vistaCantieri() {
@@ -557,10 +617,10 @@ const rigaMan = (m = {}) => `<div class="riga r3"><input name="pChi" placeholder
 function apriCantiere(key) {
   const l = lavoroDi(key); if (!l) return;
   const c = contoCantiere(l), ek = euroKm(), suggKm = !c.km ? kmNoti(l) : 0;
-  const partenza = S.diario.azienda?.indirizzo || 'casa';
+  const partenza = S.diario.azienda?.indirizzo || 'Via Ragusa 23, 10137 Torino';
   const righe = [
     ['Importo del lavoro', l.imp, incassatoL(l) ? 'incassato' : 'ancora da incassare'],
-    ['Viaggi casa-cantiere', -c.viaggio, c.km ? `${c.viaggi} × andata e ritorno × ${c.km.toLocaleString('it-IT')} km = ${Math.round(c.kmTot)} km a ${eur(ek)}/km` : 'scrivi i km qui sotto'],
+    [c.trasf ? 'Viaggi (trasferta)' : 'Viaggi casa-cantiere', -c.viaggio, c.km ? `${c.viaggi} × andata e ritorno × ${c.km.toLocaleString('it-IT')} km${c.kmLoc ? ` + ${c.gg} × ${c.kmLoc.toLocaleString('it-IT')} km sul posto andata e ritorno` : ''} = ${Math.round(c.kmTot)} km a ${eur(ek)}/km` : 'scrivi i km qui sotto'],
     ['Materiale tuo', -c.mat, c.senzaPrezzo ? (c.senzaPrezzo === 1 ? '1 articolo senza prezzo: scrivilo qui sotto' : `${c.senzaPrezzo} articoli senza prezzo: scrivili qui sotto`) : ''],
     ['Manodopera', -c.manTot, c.man.length ? `${sum(c.man, m => m.ore).toLocaleString('it-IT')} ore` : 'aiutanti o operai pagati per questo lavoro'],
     ['Spese collegate', -c.sp, c.carbFuori ? (c.carbFuori === 1 ? 'il carburante collegato è già contato nei viaggi' : `${c.carbFuori} scontrini di carburante già contati nei viaggi`) : ''],
@@ -575,8 +635,11 @@ function apriCantiere(key) {
     <tr class="sub"><td>Su ogni 100 € del lavoro</td><td class="num">${l.imp ? eur0(c.mar / l.imp * 100) : '—'}</td></tr></tfoot></table>
 
     <h3>Viaggi</h3>
-    <div class="small muted">Da ${esc(partenza)}${l.ind ? ' a ' + esc(l.ind) : ''}.</div>
-    <div class="grid2">${F('Km da casa (solo andata)', inp('km', c.km ? String(c.km).replace('.', ',') : suggKm ? String(suggKm).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 18"'))}${F('Viaggi andata e ritorno', inp('viaggi', c.x.viaggi === '' || c.x.viaggi == null ? '' : c.x.viaggi, `inputmode="numeric" placeholder="${c.gg} (uno al giorno)"`))}</div>
+    <div class="small muted">Si parte sempre da ${esc(partenza)}${l.ind ? ' per ' + esc(l.ind) : ''}.</div>
+    ${l.ind ? `<a class="btn sm" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=${encodeURIComponent(partenza)}&destination=${encodeURIComponent(l.ind)}">Vedi percorso e km su Maps</a>` : ''}
+    <label class="check trasf"><input type="checkbox" name="trasferta"${c.trasf ? ' checked' : ''}> Trasferta fuori regione: vai e torni una volta e dormi fuori</label>
+    <div class="grid2">${F(`Km da ${esc(partenza.split(',')[0])} (solo andata)`, inp('km', c.km ? String(c.km).replace('.', ',') : suggKm ? String(suggKm).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 18"'))}${F('Viaggi andata e ritorno', inp('viaggi', c.x.viaggi === '' || c.x.viaggi == null ? '' : c.x.viaggi, `inputmode="numeric" placeholder="${c.trasf ? '1' : c.gg + ' (uno al giorno)'}"`))}</div>
+    <div class="kmloc">${F('Km sul posto, dall\'alloggio al cantiere (solo andata)', inp('kmLoc', c.x.kmLoc ? String(c.x.kmLoc).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 5"'))}<div class="small muted">Contati una volta al giorno lavorato. Albergo e pasti mettili come spese collegate al cantiere.</div></div>
     ${suggKm ? '<div class="small muted">Km presi da un altro cantiere allo stesso indirizzo o dello stesso cliente: premi Salva per tenerli.</div>' : ''}
     <div class="small muted">${eur(ek)} al km: ${String(CFG().consumo).replace('.', ',')} l/100 km a ${eur(CFG().gasolio)} al litro${n2(CFG().usuraKm) ? ` + ${eur(CFG().usuraKm)} di usura` : ''}. Si cambia nelle impostazioni.</div>
 
@@ -602,7 +665,7 @@ function apriCantiere(key) {
       const zip = (a, b, cc) => fd.getAll(a).map((v, i) => [String(v).trim(), String(fd.getAll(b)[i] ?? '').trim(), String(fd.getAll(cc)[i] ?? '').trim()]);
       const materiale = zip('mNome', 'mQta', 'mPrezzo').filter(r => r[0] || n2(r[2])).map(([nome, q, p]) => ({ nome, qta: n2(q) || 1, prezzo: n2(p) }));
       const manodopera = zip('pChi', 'pOre', 'pEuro').filter(r => n2(r[1])).map(([chi, o, e]) => ({ chi, ore: n2(o), euroOra: n2(e) }));
-      const d = { ...c.x, km: n2(num('km')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
+      const d = { ...c.x, trasferta: !!fd.get('trasferta'), kmLoc: n2(num('kmLoc')), km: n2(num('km')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
       if (await salva('cantieri', key, d)) { toast('Cantiere aggiornato'); apriCantiere(key); }
       return false;
     });
@@ -650,7 +713,7 @@ function formSpesa(id, preset = {}) {
     async fd => {
       const d = { ...(x ? stripId(x) : {}), letto: false, data: fd.get('data') || TODAY, importo: n2(fd.get('importo')), categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: String(fd.get('descrizione') || '').trim(), lavoroId: fd.get('lavoroId') || '', fissoId: fd.get('fissoId') || '' };
       if (!d.importo) { toast("Scrivi l'importo"); return false; }
-      await salva('spese', x?.id, d); toast('Spesa salvata');
+      await salva('spese', x?.id, d); toast(d.data < INIZIO() ? `Spesa salvata, ma è prima del ${fmtData(INIZIO())}: non entra nei conti` : 'Spesa salvata');
     });
 }
 function formSmista(id) {
@@ -722,7 +785,7 @@ function ripartizione(da, a) {
     const prima = incassato(anno + '-01-01', addDays(k + '-01', -1)), im = incassato(k + '-01', k + '-31');
     inc += im; tx += tVar(prima + im) - tVar(prima); fis += fm; mesi++;
   }
-  const varb = sum(variabili(tutteSpese().filter(s => s.data >= da && s.data <= a)), s => s.importo);
+  const varb = sum(nonTasse(variabili(tutteSpese().filter(s => s.data >= da && s.data <= a))), s => s.importo);
   return { inc, tx, fis, varb, resta: inc - tx - fis - varb, mesi };
 }
 function vistaCassa() {
@@ -788,7 +851,7 @@ function formImpostazioni() {
     <label class="check"><input type="checkbox" name="inpsNeiFissi" id="f_inpsNeiFissi"${c.inpsNeiFissi ? ' checked' : ''}> Conta i contributi INPS fissi tra i costi fissi</label>`,
     '<button class="btn" type="button" data-act="cfgReset">Valori di partenza</button><button class="btn dark" type="submit">Salva</button>',
     async fd => {
-      const d = { aliquota: n2(fd.get('aliquota')), coeff: n2(fd.get('coeff')) || 86, giorni: n2(fd.get('giorni')) || 220, inpsFissi: n2(fd.get('inpsFissi')), minimale: n2(fd.get('minimale')), inpsAliq: n2(fd.get('inpsAliq')), rid35: !!fd.get('rid35'), camerale: n2(fd.get('camerale')), inail: n2(fd.get('inail')), inpsNeiFissi: !!fd.get('inpsNeiFissi'), consumo: n2(fd.get('consumo')) || CFG0.consumo, gasolio: n2(fd.get('gasolio')) || CFG0.gasolio, usuraKm: n2(fd.get('usuraKm')), costoOra: n2(fd.get('costoOra')) };
+      const d = { ...S.conti.cfg, aliquota: n2(fd.get('aliquota')), coeff: n2(fd.get('coeff')) || 86, giorni: n2(fd.get('giorni')) || 220, inpsFissi: n2(fd.get('inpsFissi')), minimale: n2(fd.get('minimale')), inpsAliq: n2(fd.get('inpsAliq')), rid35: !!fd.get('rid35'), camerale: n2(fd.get('camerale')), inail: n2(fd.get('inail')), inpsNeiFissi: !!fd.get('inpsNeiFissi'), consumo: n2(fd.get('consumo')) || CFG0.consumo, gasolio: n2(fd.get('gasolio')) || CFG0.gasolio, usuraKm: n2(fd.get('usuraKm')), costoOra: n2(fd.get('costoOra')) };
       await salva('cfg', 'impostazioni', d); toast('Impostazioni salvate');
     });
 }
@@ -878,7 +941,8 @@ document.addEventListener('click', async e => {
     case 'voceFA': { const v = VOCI_FA().find(v => v[0] === arg), x = v && fissoDiVoce(v); if (x) formFisso(x.id); else if (v) formFisso(null, { nome: v[1], freq: v[2], categoria: v[3], scadenza: v[4], voce: v[0] }); break; }
     case 'delFisso': if (await elimina('fissi', id)) { closeSheet(); toast('Costo fisso eliminato'); } break;
     case 'impostazioni': formImpostazioni(); break;
-    case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0 }); closeSheet(); toast('Valori di partenza ripristinati'); break;
+    case 'saldo': formSaldo(); break;
+    case 'cfgReset': await salva('cfg', 'impostazioni', { ...CFG0, inizio: INIZIO(), saldoIniziale: CFG().saldoIniziale }); closeSheet(); toast('Valori di partenza ripristinati'); break;
   }
 });
 document.addEventListener('submit', async e => {
@@ -889,7 +953,7 @@ document.addEventListener('submit', async e => {
   const data = fd.get('data') || TODAY;
   const delGiorno = lavoriTutti().filter(l => lavoraIl(l, data));
   const d = { data, importo, categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: '', lavoroId: delGiorno.length === 1 ? delGiorno[0].key : '', fissoId: '' };
-  if (await salva('spese', null, d)) toast(`Spesa di ${eur(importo)} aggiunta in ${catNome(d.categoria)}`);
+  if (await salva('spese', null, d)) toast(data < INIZIO() ? `Spesa salvata, ma è prima del ${fmtData(INIZIO())}: non entra nei conti` : `Spesa di ${eur(importo)} aggiunta in ${catNome(d.categoria)}`);
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'upScontrino' && e.target.files.length) { const f = e.target.files[0]; e.target.value = ''; fotoScontrino(f); }
