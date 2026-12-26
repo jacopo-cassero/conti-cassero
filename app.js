@@ -42,12 +42,12 @@ const FASI = [['prima', 'Prima'], ['durante', 'Durante'], ['dopo', 'Dopo'], ['de
 const STATI = [['da_usare', 'Da usare', 'warn'], ['in_lavorazione', 'In lavorazione', 'in'], ['pubblicato', 'Pubblicato', 'ok']];
 const statoOf = k => STATI.find(s => s[0] === k) || STATI[0];
 // valori INPS artigiani 2025: vanno aggiornati con quelli dell'anno dal commercialista
-const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true };
+const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0 };
 const MAX_FILE = 50 * 1024 * 1024;
 
 /* ---------- stato ---------- */
 const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {} }, conti: { spese: [], fissi: [], smista: {}, media: [], cfg: {} } };
-const UI = { tab: 'giornata', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', soc: 'tutti', caricati: false, carico: '' };
+const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', soc: 'tutti', caricati: false, carico: '' };
 const CFG = () => ({ ...CFG0, ...S.conti.cfg });
 
 const fatturato = x => n2(x.importoCons != null ? x.importoCons : x.importo != null ? x.importo : x.costo);
@@ -168,13 +168,14 @@ async function riempiAnteprime() {
 
 /* ---------- interfaccia comune ---------- */
 const ICON = {
+  home: '<path d="M3 11l9-7 9 7M5 9.5V20h5v-6h4v6h5V9.5"/>',
   giornata: '<path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4M9 15h2"/>',
   spese: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6M9 16h3"/>',
   fissi: '<path d="M12 3v18M7 7h7.5a3 3 0 0 1 0 6H9.5a3 3 0 0 0 0 6H17"/>',
   cassa: '<path d="M3 7h18v12H3zM3 11h18M7 15h3"/>',
   social: '<path d="M4 6h3l2-2h6l2 2h3v13H4zM12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z"/>',
 };
-const TABS = [['giornata', 'Giornata'], ['spese', 'Spese'], ['fissi', 'Costi fissi'], ['cassa', 'Cassa e tasse'], ['social', 'Social']];
+const TABS = [['home', 'Home'], ['giornata', 'Giornata'], ['spese', 'Spese'], ['fissi', 'Costi fissi'], ['cassa', 'Tasse'], ['social', 'Social']];
 function setSync(t) { $('#sync').textContent = t; }
 const F = (label, inner) => `<label class="f"><span>${label}</span>${inner}</label>`;
 const inp = (name, value, extra = '') => `<input name="${name}" id="f_${name}" value="${esc(value)}" ${extra}>`;
@@ -197,6 +198,71 @@ function openSheet(title, body, foot, onSubmit) {
 }
 const closeSheet = () => { const d = $('#sheet'); if (d.open) d.close(); sheetSubmit = null; };
 $('#sheetForm').addEventListener('submit', async e => { e.preventDefault(); if (sheetSubmit) { const ok = await sheetSubmit(new FormData(e.target), e.submitter); if (ok !== false) closeSheet(); } });
+
+/* ---------- Home ---------- */
+function graficoAnno(y) {
+  const mesi = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`);
+  const sp = tutteSpese();
+  const D = mesi.map(m => ({ m, ent: incassato(m + '-01', m + '-31'), usc: sum(sp.filter(s => s.data.startsWith(m)), s => s.importo) }));
+  const max = Math.max(1, ...D.map(d => Math.max(d.ent, d.usc)));
+  const W = 360, H = 170, top = 10, base = 140, cw = W / 12, bw = cw * 0.34;
+  const h = v => v / max * (base - top);
+  const tacche = [0.5, 1].map(f => `<line x1="0" x2="${W}" y1="${base - (base - top) * f}" y2="${base - (base - top) * f}" class="gr"/><text x="${W}" y="${base - (base - top) * f - 3}" text-anchor="end" class="ax">${eur0(max * f)}</text>`).join('');
+  const barre = D.map((d, i) => { const x = i * cw + cw / 2;
+    return `<g><title>${nomeMese(d.m)}: entrate ${eur0(d.ent)}, uscite ${eur0(d.usc)}</title>
+      <rect x="${x - bw - 1}" y="${base - h(d.ent)}" width="${bw}" height="${h(d.ent)}" rx="2" fill="var(--c5)"/>
+      <rect x="${x + 1}" y="${base - h(d.usc)}" width="${bw}" height="${h(d.usc)}" rx="2" fill="var(--c2)"/>
+      <text x="${x}" y="${base + 16}" text-anchor="middle" class="ax${d.m === TODAY.slice(0, 7) ? ' cur' : ''}">${MESI[i].slice(0, 1).toUpperCase()}</text></g>`; }).join('');
+  const te = sum(D, d => d.ent), tu = sum(D, d => d.usc);
+  return { svg: `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Entrate e uscite mese per mese nel ${y}">${tacche}<line x1="0" x2="${W}" y1="${base}" y2="${base}" class="gr0"/>${barre}</svg>`, te, tu };
+}
+function quickSpesa() {
+  return `<section class="card"><h3>Nuova spesa</h3>
+    ${btnScontrino('big')}
+    <form id="quickSpesa" class="quick" autocomplete="off">
+      <div class="grid2">${F('Importo €', '<input name="importo" inputmode="decimal" placeholder="0,00" required>')}${F('Categoria', sel('categoria', CAT, 'materiale'))}</div>
+      <div class="grid2">${F('Fornitore', '<input name="fornitore" placeholder="es. Würth, Eni, bar">')}${F('Data', `<input name="data" type="date" value="${TODAY}" required>`)}</div>
+      <div class="row between"><button class="linkbtn" type="button" data-act="spesa">Più dettagli (cantiere, costo fisso)</button><button class="btn dark" type="submit">Aggiungi</button></div>
+    </form></section>`;
+}
+function tabellaTasse(y) {
+  const c = CFG(), corrente = y === TODAY.slice(0, 4);
+  const ytd = incassato(y + '-01-01', corrente ? TODAY : y + '-12-31');
+  const passati = corrente ? Math.max(1, daysBetween(y + '-01-01', TODAY) + 1) : 365;
+  const proie = corrente && passati > 30 ? ytd / passati * 365 : ytd;
+  const bolli = n => 2 * lavoriTutti().filter(l => l.amm === 'pag' && l.data.startsWith(y) && (!corrente || n || l.data <= TODAY) && l.imp > 77.47).length;
+  const righe = (inc, prev) => { const t = tasse(inc); return { inps: t.inps, imposta: t.imposta, irpef: 0, camerale: c.camerale, inail: c.inail, bolli: bolli(prev), red: t.red }; };
+  const A = righe(ytd, false), B = righe(proie, true);
+  const voci = [
+    ['imposta', `Imposta sostitutiva ${c.aliquota}%`, `sul reddito (${c.coeff}% dell'incassato) meno l'INPS`],
+    ['inps', `INPS artigiani${c.rid35 ? ' (ridotta 35%)' : ''}`, c.rid35 ? `fissi ${eur0(c.inpsFissi * .65)} + ${c.inpsAliq}% sopra il minimale, già ridotti del 35%` : 'senza riduzione: se l\'hai chiesta, attivala in basso'],
+    ['irpef', 'IRPEF e addizionali', 'nel forfettario non si pagano: le sostituisce l\'imposta sostitutiva'],
+    ['camerale', 'Diritto camerale', 'Camera di Commercio, una volta all\'anno'],
+    ['inail', 'INAIL artigiano', c.inail ? 'premio annuo' : 'metti l\'importo del tuo avviso INAIL in Impostazioni'],
+    ['bolli', 'Bolli sulle fatture', '2 € per ogni fattura sopra 77,47 €; di solito li rimborsa il cliente'],
+  ];
+  const tot = R => R.imposta + R.inps + R.irpef + R.camerale + R.inail + R.bolli;
+  const mostraB = corrente && proie > ytd + 1;
+  return `<section class="card"><div class="row between"><h3>Tasse ${esc(y)}</h3><span class="chip warn">stima</span></div>
+    <table class="tt"><thead><tr><th>Voce</th><th>${corrente ? 'Finora' : 'Anno'}</th>${mostraB ? '<th>Previsione anno</th>' : ''}</tr></thead><tbody>
+    <tr class="sub"><td>Incassato</td><td>${eur0(ytd)}</td>${mostraB ? `<td>${eur0(proie)}</td>` : ''}</tr>
+    ${voci.map(([k, l, n]) => `<tr><td>${esc(l)}<small>${esc(n)}</small></td><td class="num">${eur0(A[k])}</td>${mostraB ? `<td class="num">${eur0(B[k])}</td>` : ''}</tr>`).join('')}
+    </tbody><tfoot><tr><td>Totale</td><td class="num">${eur0(tot(A))}</td>${mostraB ? `<td class="num">${eur0(tot(B))}</td>` : ''}</tr>
+    <tr class="sub"><td>Su ogni 100 € incassati</td><td class="num">${ytd ? eur0(tot(A) / ytd * 100) : '—'}</td>${mostraB ? `<td class="num">${eur0(tot(B) / proie * 100)}</td>` : ''}</tr></tfoot></table>
+    <div class="row"><button class="btn sm" type="button" data-act="impostazioni">Impostazioni tasse</button>${c.rid35 ? '' : '<button class="btn sm" type="button" data-act="rid35">Ho la riduzione INPS del 35%</button>'}</div>
+  </section>`;
+}
+function vistaHome() {
+  const y = UI.anno, g = graficoAnno(y), saldo = g.te - g.tu;
+  return `
+  ${quickSpesa()}
+  <section class="card"><div class="row between"><h3>Entrate e uscite</h3>${nav('anno', y)}</div>
+    <div class="kpis light"><div class="kpi"><b class="pos">${eur0(g.te)}</b><span>Entrate</span></div><div class="kpi"><b class="neg">${eur0(g.tu)}</b><span>Uscite</span></div><div class="kpi"><b>${eur0(saldo)}</b><span>Differenza</span></div></div>
+    ${g.svg}
+    <div class="legend row"><div><s style="background:var(--c5)"></s><span>Entrate (lavori incassati)</span></div><div><s style="background:var(--c2)"></s><span>Uscite (spese registrate)</span></div></div>
+  </section>
+  ${tabellaTasse(y)}`;
+}
 
 /* ---------- Giornata ---------- */
 function vistaGiornata() {
@@ -426,11 +492,12 @@ function formImpostazioni() {
     <div class="grid2">${F('Coefficiente di redditività %', inp('coeff', c.coeff, 'inputmode="decimal"'))}${F('Giorni lavorativi all\'anno', inp('giorni', c.giorni, 'inputmode="numeric"'))}</div>
     <div class="grid2">${F('INPS contributi fissi €/anno', inp('inpsFissi', c.inpsFissi, 'inputmode="decimal"'))}${F('Reddito minimale INPS €', inp('minimale', c.minimale, 'inputmode="decimal"'))}</div>
     ${F('INPS sopra il minimale %', inp('inpsAliq', c.inpsAliq, 'inputmode="decimal"'))}
+    <div class="grid2">${F('Diritto camerale €/anno', inp('camerale', c.camerale, 'inputmode="decimal"'))}${F('INAIL €/anno', inp('inail', c.inail, 'inputmode="decimal"'))}</div>
     <label class="check"><input type="checkbox" name="rid35" id="f_rid35"${c.rid35 ? ' checked' : ''}> Ho chiesto la riduzione INPS del 35% per i forfettari</label>
     <label class="check"><input type="checkbox" name="inpsNeiFissi" id="f_inpsNeiFissi"${c.inpsNeiFissi ? ' checked' : ''}> Conta i contributi INPS fissi tra i costi fissi</label>`,
     '<button class="btn" type="button" data-act="cfgReset">Valori di partenza</button><button class="btn dark" type="submit">Salva</button>',
     async fd => {
-      const d = { aliquota: n2(fd.get('aliquota')), coeff: n2(fd.get('coeff')) || 86, giorni: n2(fd.get('giorni')) || 220, inpsFissi: n2(fd.get('inpsFissi')), minimale: n2(fd.get('minimale')), inpsAliq: n2(fd.get('inpsAliq')), rid35: !!fd.get('rid35'), inpsNeiFissi: !!fd.get('inpsNeiFissi') };
+      const d = { aliquota: n2(fd.get('aliquota')), coeff: n2(fd.get('coeff')) || 86, giorni: n2(fd.get('giorni')) || 220, inpsFissi: n2(fd.get('inpsFissi')), minimale: n2(fd.get('minimale')), inpsAliq: n2(fd.get('inpsAliq')), rid35: !!fd.get('rid35'), camerale: n2(fd.get('camerale')), inail: n2(fd.get('inail')), inpsNeiFissi: !!fd.get('inpsNeiFissi') };
       await salva('cfg', 'impostazioni', d); toast('Impostazioni salvate');
     });
 }
@@ -548,7 +615,7 @@ function render() {
   if (!logged) { main.innerHTML = vistaLogin(); return; }
   if (!UI.caricati) { main.innerHTML = '<div class="empty">Leggo i dati…</div>'; return; }
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button class="tab" type="button" data-act="tab" data-arg="${k}" aria-current="${k === UI.tab}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>${l}</button>`).join('');
-  const V = { giornata: vistaGiornata, spese: vistaSpese, fissi: vistaFissi, cassa: vistaCassa, social: vistaSocial }[UI.tab] || vistaGiornata;
+  const V = { home: vistaHome, giornata: vistaGiornata, spese: vistaSpese, fissi: vistaFissi, cassa: vistaCassa, social: vistaSocial }[UI.tab] || vistaHome;
   main.innerHTML = V();
   riempiAnteprime();
 }
@@ -570,6 +637,7 @@ document.addEventListener('click', async e => {
     case 'spesaCantiere': { const l = lavoroDi(arg); formSpesa(null, { lavoroId: arg, data: l?.data || TODAY }); break; }
     case 'smista': formSmista(id); break;
     case 'cantiere': apriCantiere(arg); break;
+    case 'rid35': await salva('cfg', 'impostazioni', { ...S.conti.cfg, rid35: true }); toast('Riduzione INPS del 35% attivata'); break;
     case 'delSpesa': { const f = S.conti.spese.find(x => x.id === id)?.foto; if (await elimina('spese', id)) { if (f) sb.storage.from('social').remove([f]); closeSheet(); toast('Spesa eliminata'); } break; }
     case 'fotoScontrino': { e.preventDefault(); const im = b.querySelector('img'); if (im?.src) window.open(im.src, '_blank'); break; }
     case 'fisso': formFisso(id); break;
@@ -586,6 +654,16 @@ document.addEventListener('click', async e => {
       break;
     }
   }
+});
+document.addEventListener('submit', async e => {
+  if (e.target.id !== 'quickSpesa') return;
+  e.preventDefault();
+  const fd = new FormData(e.target), importo = n2(fd.get('importo'));
+  if (!importo) { toast("Scrivi l'importo"); return; }
+  const data = fd.get('data') || TODAY;
+  const delGiorno = lavoriTutti().filter(l => l.data <= data && l.fine >= data);
+  const d = { data, importo, categoria: fd.get('categoria'), fornitore: String(fd.get('fornitore') || '').trim(), descrizione: '', lavoroId: delGiorno.length === 1 ? delGiorno[0].key : '', fissoId: '' };
+  if (await salva('spese', null, d)) toast(`Spesa di ${eur(importo)} aggiunta in ${catNome(d.categoria)}`);
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'upMedia' && e.target.files.length) caricaMedia(e.target.files);
