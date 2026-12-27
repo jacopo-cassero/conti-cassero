@@ -32,7 +32,7 @@ let toastT = 0;
 function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2800); }
 
 /* ---------- regole di dominio ---------- */
-const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['assicurazioni', 'Assicurazioni'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['tasse', 'Tasse e INPS pagati (F24)'], ['altro', 'Altro']];
+const CAT = [['materiale', 'Materiale da posa'], ['carburante', 'Carburante'], ['furgone', 'Furgone'], ['pasti', 'Pranzi e pasti'], ['pedaggi', 'Autostrada e parcheggi'], ['attrezzatura', 'Attrezzatura'], ['dpi', 'Abbigliamento e DPI'], ['telefono', 'Telefono e ufficio'], ['assicurazioni', 'Assicurazioni'], ['commercialista', 'Commercialista e banca'], ['social', 'Pubblicità e social'], ['formazione', 'Corsi e fiere'], ['tasse', 'Tasse e INPS pagati (F24)'], ['prelievo', 'Prelievi per te (non sono spese)'], ['altro', 'Altro']];
 const catNome = k => (CAT.find(c => c[0] === k) || CAT[CAT.length - 1])[1];
 // smistamento automatico delle spese del Diario segnate "altro"
 const REGOLE = [[/pranz|bar\b|bar |ristor|pizz|trattor|panin|caff|tola/i, 'pasti'], [/autostr|telepass|pedagg|parchegg|park/i, 'pedaggi'], [/gasolio|diesel|benzin|carbur|eni\b|q8|ip\b|tamoil/i, 'carburante'], [/tagliand|gomm|revision|bollo|assicur|meccanic|carrozz/i, 'furgone']];
@@ -42,13 +42,20 @@ const freqOf = k => FREQ.find(f => f[0] === k) || FREQ[0];
 const CFG0 = { aliquota: 15, coeff: 86, inpsFissi: 4460.64, minimale: 18555, inpsAliq: 24, rid35: false, giorni: 220, inpsNeiFissi: true, camerale: 53, inail: 0, consumo: 6.5, gasolio: 1.75, usuraKm: 0, costoOra: 20, inizio: '2027-01-01', saldoIniziale: null, pImposta: 'Imposta sostitutiva', pInps: 'INPS', pAltre: 'Altre tasse' };
 
 /* ---------- stato ---------- */
-const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} } };
+const S = { uid: null, owner: null, email: '', diario: { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} }, conti: { spese: [], fissi: [], entrate: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} } };
 const UI = { tab: 'home', day: TODAY, mese: TODAY.slice(0, 7), anno: TODAY.slice(0, 4), spesePer: 'mese', cassaPer: 'mese', cantF: 'tutti', repPer: 'mese', repRef: TODAY, caricati: false };
 const CFG = () => ({ ...CFG0, ...S.conti.cfg });
 // i conti partono da questa data: prima è tutto a zero
 const INIZIO = () => CFG().inizio || CFG0.inizio;
 // le tasse pagate con F24 escono dal conto, ma nei costi ci sono già come stima: non si contano due volte
-const nonTasse = arr => arr.filter(s => s.categoria !== 'tasse');
+const nonTasse = arr => arr.filter(s => s.categoria !== 'tasse' && s.categoria !== 'prelievo');
+// i soldi che prendi per te escono dal conto ma non sono un costo dell'attività
+const noPrel = arr => arr.filter(s => s.categoria !== 'prelievo');
+// lavori del Diario già compresi negli incassi importati dal file Excel: non si contano due volte
+const giaSet = () => memo('gia', () => new Set(CFG().giaInExcel || []));
+const lavPag = l => l.amm === 'pag' && !giaSet().has(l.key);
+// incassi registrati in Conti (importati o scritti a mano); tassabili = fatture, gli altri (cashback, versamenti) entrano solo sul conto
+const entrateConti = (da, a, tass = true) => S.conti.entrate.filter(e => e.data && e.data >= da && e.data <= a && e.data >= INIZIO() && (e.tassabile !== false) === tass);
 
 const fatturato = x => n2(x.importoCons != null ? x.importoCons : x.importo != null ? x.importo : x.costo);
 // calcoli tenuti in memoria fino al prossimo disegno della pagina
@@ -83,16 +90,17 @@ function _tutteSpese() {
 const variabili = arr => arr.filter(s => !s.fissoId);
 
 function incassato(da, a) {
-  const L = lavoriTutti().filter(l => l.amm === 'pag' && l.data >= da && l.data <= a);
+  const L = lavoriTutti().filter(l => lavPag(l) && l.data >= da && l.data <= a);
   const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && m.data >= da && m.data <= a && m.data >= INIZIO());
-  return sum(L, l => l.imp) + sum(E, m => m.importo);
+  return sum(L, l => l.imp) + sum(E, m => m.importo) + sum(entrateConti(da, a), e => e.importo);
 }
 
 // tasse del forfettario su un incassato annuo
-function tasse(inc) {
+// f = parte dell'anno in cui l'attività è aperta (il primo anno i contributi fissi si pagano solo dai mesi di apertura)
+function tasse(inc, f = 1) {
   const c = CFG(), r = c.rid35 ? 0.65 : 1;
   const red = inc * c.coeff / 100;
-  const fissi = c.inpsFissi * r;
+  const fissi = c.inpsFissi * r * f;
   const inps = fissi + Math.max(0, red - c.minimale) * c.inpsAliq / 100 * r;
   const imponibile = Math.max(0, red - inps);
   const imposta = imponibile * c.aliquota / 100;
@@ -129,7 +137,7 @@ async function carica() {
     ]);
     const D = { lavori: [], interventi: [], movimenti: [], furgone: {}, azienda: {} };
     for (const r of dia) { if (r.kind === 'cfg') { if (r.id === 'furgone') D.furgone = r.data || {}; if (r.id === 'azienda') D.azienda = r.data || {}; } else D[r.kind].push({ id: r.id, ...r.data }); }
-    const K = { spese: [], fissi: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} };
+    const K = { spese: [], fissi: [], entrate: [], smista: {}, cantieri: {}, pocket: {}, media: [], cfg: {} };
     for (const r of con) {
       if (r.kind === 'cfg') K.cfg = r.data || {};
       else if (r.kind === 'smista' || r.kind === 'cantieri' || r.kind === 'pocket') K[r.kind][r.id] = r.data || {};
@@ -217,7 +225,7 @@ $('#sheetForm').addEventListener('submit', async e => { e.preventDefault(); if (
 /* ---------- Home ---------- */
 function graficoAnno(y) {
   const mesi = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`);
-  const sp = tutteSpese();
+  const sp = noPrel(tutteSpese());
   const D = mesi.map(m => ({ m, ent: incassato(m + '-01', m + '-31'), usc: sum(sp.filter(s => s.data.startsWith(m)), s => s.importo) }));
   const max = Math.max(1, ...D.map(d => Math.max(d.ent, d.usc)));
   const W = 360, H = 170, top = 10, base = 140, cw = W / 12, bw = cw * 0.34;
@@ -243,14 +251,15 @@ function quickSpesa() {
 function tabellaTasse(y) {
   const c = CFG(), corrente = y === TODAY.slice(0, 4);
   const ytd = incassato(y + '-01-01', corrente ? TODAY : y + '-12-31');
-  const passati = corrente ? Math.max(1, daysBetween(y + '-01-01', TODAY) + 1) : 365;
-  const proie = corrente && passati > 30 ? ytd / passati * 365 : ytd;
-  const bolli = n => 2 * lavoriTutti().filter(l => l.amm === 'pag' && l.data.startsWith(y) && (!corrente || n || l.data <= TODAY) && l.imp > 77.47).length;
-  const righe = (inc, prev) => { const t = tasse(inc); return { inps: t.inps, imposta: t.imposta, irpef: 0, camerale: c.camerale, inail: c.inail, bolli: bolli(prev), red: t.red }; };
+  const d1 = INIZIO() > y + '-01-01' && INIZIO().startsWith(y) ? INIZIO() : y + '-01-01', aperti = daysBetween(d1, y + '-12-31') + 1, fr = Math.min(1, aperti / 365);
+  const passati = corrente ? Math.max(1, daysBetween(d1, TODAY) + 1) : aperti;
+  const proie = corrente && passati > 30 ? ytd / passati * aperti : ytd;
+  const bolli = n => 2 * (lavoriTutti().filter(l => lavPag(l) && l.data.startsWith(y) && (!corrente || n || l.data <= TODAY) && l.imp > 77.47).length + sum(entrateConti(y + '-01-01', corrente && !n ? TODAY : y + '-12-31'), e => n2(e.importo) > 77.47 ? Math.max(1, n2(e.nFatt)) : 0));
+  const righe = (inc, prev) => { const t = tasse(inc, fr); return { inps: t.inps, imposta: t.imposta, irpef: 0, camerale: c.camerale, inail: c.inail, bolli: bolli(prev), red: t.red }; };
   const A = righe(ytd, false), B = righe(proie, true);
   const voci = [
     ['imposta', `Imposta sostitutiva ${c.aliquota}%`, `sul reddito (${c.coeff}% dell'incassato) meno l'INPS`],
-    ['inps', `INPS artigiani${c.rid35 ? ' (ridotta 35%)' : ''}`, c.rid35 ? `fissi ${eur0(c.inpsFissi * .65)} + ${c.inpsAliq}% sopra il minimale, già ridotti del 35%` : 'senza riduzione: se l\'hai chiesta, attivala in basso'],
+    ['inps', `INPS artigiani${c.rid35 ? ' (ridotta 35%)' : ''}`, c.rid35 ? `fissi ${eur0(c.inpsFissi * .65 * fr)}${fr < 1 ? ' (dall\'apertura)' : ''} + ${c.inpsAliq}% sopra il minimale, già ridotti del 35%` : 'senza riduzione: se l\'hai chiesta, attivala in basso'],
     ['irpef', 'IRPEF e addizionali', 'nel forfettario non si pagano: le sostituisce l\'imposta sostitutiva'],
     ['camerale', 'Diritto camerale', 'Camera di Commercio, una volta all\'anno'],
     ['inail', 'INAIL artigiano', c.inail ? 'premio annuo' : 'metti l\'importo del tuo avviso INAIL in Impostazioni'],
@@ -298,18 +307,20 @@ function contoBanca() {
   const sp = tutteSpese().filter(s => s.data <= a);
   const matSp = sp.filter(s => s.categoria === 'materiale');
   const mat = sum(matSp, s => s.importo), f24 = sum(sp.filter(s => s.categoria === 'tasse'), s => s.importo);
-  const altre = sum(sp, s => s.importo) - mat - f24;
+  const prel = sum(sp.filter(s => s.categoria === 'prelievo'), s => s.importo);
+  const extra = a >= da ? sum(entrateConti(da, a, false), e => e.importo) : 0;
+  const altre = sum(sp, s => s.importo) - mat - f24 - prel;
   // materiale per il magazzino (non collegato a un cantiere) e quanto ne hai già usato nei cantieri, al prezzo pagato
   const perMag = sum(matSp.filter(s => !s.lavoroId), s => s.importo);
   const usato = sum(lavoriTutti().filter(l => l.data <= a), l => contoCantiere(l).mat);
   // tasse maturate nell'anno: imposta e INPS sull'incassato + la parte dei contributi fissi dei giorni passati, meno gli F24 già pagati
   const y = (a >= da ? a : da).slice(0, 4), d1 = (y + '-01-01' > da ? y + '-01-01' : da);
   const giorni = a >= d1 ? daysBetween(d1, a) + 1 : 0;
-  const mat_tx = a >= da ? tVar(incassato(y + '-01-01', a)) + tasse(0).fissi * giorni / 365 : 0;
+  const mat_tx = a >= da ? tVar(incassato(y + '-01-01', a)) + (tasse(0).fissi + n2(c.camerale) + n2(c.inail)) * giorni / 365 : 0;
   const f24y = sum(sp.filter(s => s.categoria === 'tasse' && s.data.startsWith(y)), s => s.importo);
   const tx = Math.max(0, mat_tx - f24y);
-  const saldo = n2(s0) + inc - mat - altre - f24;
-  return { s0, inc, mat, f24, altre, perMag, usato, mag: Math.max(0, perMag - usato), maturate: mat_tx, f24y, tx, saldo, liberi: saldo - tx, y, partito: a >= da };
+  const saldo = n2(s0) + inc + extra - mat - altre - f24 - prel;
+  return { s0, inc, extra, prel, mat, f24, altre, perMag, usato, mag: Math.max(0, perMag - usato), maturate: mat_tx, f24y, tx, saldo, liberi: saldo - tx, y, partito: a >= da };
 }
 function cardConto() {
   const b = contoBanca(), d0 = fmtData(INIZIO());
@@ -321,10 +332,12 @@ function cardConto() {
     ${b.partito ? '' : `<div class="notice in">I conti partono dal <b>${d0}</b>.</div>`}
     <table class="tt"><tbody>
     ${r(`Saldo al ${d0}`, eur0(b.s0))}
-    ${r('+ Incassato', eur0(b.inc), 'lavori segnati «Incassato» nel Diario')}
+    ${r('+ Incassato', eur0(b.inc), 'fatture incassate (dal file Excel) e lavori segnati «Incassato» nel Diario')}
+    ${b.extra ? r('+ Altre entrate', eur0(b.extra), 'cashback, versamenti: non si pagano tasse') : ''}
     ${r('− Materiale comprato', b.mat ? eur0(-b.mat) : '—', 'tutto quello che hai pagato, anche quello ancora in magazzino')}
     ${r('− Altre spese', b.altre ? eur0(-b.altre) : '—', 'carburante, pasti, furgone, costi fissi pagati…')}
-    ${b.f24 ? r('− Tasse e INPS pagati', eur0(-b.f24), 'F24 registrati come spesa') : ''}
+    ${b.f24 ? r('− Tasse e INPS pagati', eur0(-b.f24), 'F24 e INAIL registrati come spesa') : ''}
+    ${b.prel ? r('− Prelievi per te', eur0(-b.prel), 'soldi passati a te: non sono spese dell\'attività') : ''}
     </tbody><tfoot>${r('Sul conto dovresti avere', `<span class="${b.saldo < 0 ? 'neg' : ''}">${eur0(b.saldo)}</span>`)}
     ${b.partito ? r(`Da tenere da parte per tasse e INPS ${b.y}`, b.tx ? eur0(-b.tx) : '—', `maturate finora ${eur0(b.maturate)}${b.f24y ? `, già pagati con F24 ${eur0(b.f24y)}` : ''} · stima`, 'sub') : ''}
     ${b.partito ? r('Davvero tuoi', `<span class="${b.liberi < 0 ? 'neg' : 'pos'}">${eur0(b.liberi)}</span>`) : ''}</tfoot></table>
@@ -502,7 +515,7 @@ function vistaReport() {
   const storia = Array.from({ length: 6 }, (_, i) => spostaPeriodo(t, ref, i - 5)).map(r => { const q = periodo(t, r); return { r, nome: nomePeriodo(t, r), R: contoPeriodo(q.da, q.a), futuro: q.da > TODAY, prima: q.a < inizioDati() }; }).filter(x => !x.futuro && !x.prima);
   const maxS = Math.max(1, ...storia.map(x => Math.abs(x.R.resta)), ...storia.map(x => x.R.ricavi));
   const L = lavoriTutti().filter(l => l.data <= p.a && l.fine >= p.da && l.data <= TODAY && l.imp > 0);
-  const sp = variabili(tutteSpese()).filter(s => s.data >= p.da && s.data <= R.fine);
+  const sp = noPrel(variabili(tutteSpese())).filter(s => s.data >= p.da && s.data <= R.fine);
   const perCat = CAT.map(([k, n]) => [n, sum(sp.filter(s => s.categoria === k), s => s.importo)]).filter(c => c[1] > 0).sort((a, b) => b[1] - a[1]);
   const maxC = perCat[0]?.[1] || 1;
   const righe = [
@@ -689,7 +702,7 @@ function rigaSpesa(s) {
 function vistaSpese() {
   const anno = UI.spesePer === 'anno';
   const pre = anno ? UI.anno : UI.mese;
-  const L = tutteSpese().filter(s => s.data.startsWith(pre));
+  const L = noPrel(tutteSpese()).filter(s => s.data.startsWith(pre));
   const tot = sum(L, s => s.importo);
   const perCat = CAT.map(([k, n]) => [n, sum(L.filter(s => s.categoria === k), s => s.importo)]).filter(c => c[1] > 0).sort((a, b) => b[1] - a[1]);
   const max = perCat[0]?.[1] || 1;
@@ -803,9 +816,10 @@ function ripartizione(da, a) {
 // e la quota dei costi fissi delle tasse (INPS fissi, camera di commercio, INAIL) maturata dall'incasso prima
 function incassiAnno(y) {
   const da = y + '-01-01' > INIZIO() ? y + '-01-01' : INIZIO(), a = y + '-12-31';
-  const L = lavoriTutti().filter(l => incassatoL(l) && l.imp > 0 && l.data >= da && l.data <= a && l.data <= TODAY).map(l => ({ key: l.key, data: l.data, nome: l.nome || 'Senza cliente', descr: l.descr, imp: l.imp }));
+  const L = lavoriTutti().filter(l => lavPag(l) && l.imp > 0 && l.data >= da && l.data <= a && l.data <= TODAY).map(l => ({ key: l.key, data: l.data, nome: l.nome || 'Senza cliente', descr: l.descr, imp: l.imp }));
   const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && n2(m.importo) > 0 && m.data >= da && m.data <= a && m.data <= TODAY).map(m => ({ key: 'movimenti:' + m.id, data: m.data, nome: m.cliente || m.descrizione || 'Entrata', descr: m.descrizione || '', imp: n2(m.importo) }));
-  return [...L, ...E].sort((x, z) => x.data.localeCompare(z.data) || x.key.localeCompare(z.key));
+  const C = entrateConti(da, a < TODAY ? a : TODAY).filter(e => n2(e.importo) > 0).map(e => ({ key: 'entrate:' + e.id, data: e.data, nome: e.cliente || 'Incasso', descr: e.rif || '', imp: n2(e.importo), bolli: n2(e.importo) > 77.47 ? Math.max(1, n2(e.nFatt)) : 0 }));
+  return [...L, ...E, ...C].sort((x, z) => x.data.localeCompare(z.data) || x.key.localeCompare(z.key));
 }
 const pocketNomi = () => { const c = CFG(); return { imposta: c.pImposta || 'Imposta sostitutiva', inps: c.pInps || 'INPS', altre: c.pAltre || 'Altre tasse' }; };
 function pocketAnno(y) {
@@ -818,7 +832,7 @@ function pocketAnno(y) {
     const R = I.map(x => {
       const t0 = tasse(prima), t1 = tasse(prima + x.imp);
       let imposta = t1.imposta - t0.imposta, inps = t1.inpsVar - t0.inpsVar;
-      const bollo = x.imp > 77.47 && x.key.startsWith('lavori:') ? 2 : 0;
+      const bollo = x.bolli != null ? 2 * x.bolli : x.imp > 77.47 && x.key.startsWith('lavori:') ? 2 : 0;
       // quota fissi maturata fino a oggi, senza superare quello che resta dell'incasso (il resto passa al prossimo)
       let libero = Math.max(0, x.imp - imposta - inps - bollo);
       const f = Math.min(libero, Math.max(0, quota(fissiAnno, x.data) - datiF)); datiF += f; libero -= f;
@@ -887,7 +901,7 @@ function vistaCassa() {
     <div class="legend">${parti.map(p => `<div><s style="background:${p[2]}"></s><span>${p[0]}</span><b class="num">${eur0(p[1])}</b></div>`).join('')}</div>
     ${r.resta < 0 ? `<div class="notice">Nel periodo mancano <b>${eur0(-r.resta)}</b> per coprire tasse, costi fissi e spese.</div>` : ''}
     ${r.inc ? `<div class="notice in">Su ogni <b>100 €</b> incassati: <b>${cento(r.tx)}</b> per tasse e INPS, <b>${cento(r.fis)}</b> per i costi fissi, <b>${cento(r.varb)}</b> per le spese, <b>${cento(Math.max(0, r.resta))}</b> restano a te.</div>` : ''}
-    <div class="small muted">L'incassato sono i lavori e gli interventi segnati «Incassato» nel Diario, alla data del lavoro. Le tasse tengono conto di quanto hai già incassato nell'anno. I costi fissi sono ${eur0(fissiAnnui() / 12)} al mese.</div>
+    <div class="small muted">L'incassato sono le fatture incassate (quelle del 2026 importate dal file Excel, alla data dell'incasso) e i lavori segnati «Incassato» nel Diario, alla data del lavoro. Le tasse tengono conto di quanto hai già incassato nell'anno. I costi fissi sono ${eur0(fissiAnnui() / 12)} al mese.</div>
   </section>
   <section class="card"><div class="row between"><h3>Tasse ${esc(y)}</h3><span class="chip warn">stima</span></div>
     <div class="kpis light">
