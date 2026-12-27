@@ -54,6 +54,9 @@ const noPrel = arr => arr.filter(s => s.categoria !== 'prelievo');
 // lavori del Diario già compresi negli incassi importati dal file Excel: non si contano due volte
 const giaSet = () => memo('gia', () => new Set(CFG().giaInExcel || []));
 const lavPag = l => l.amm === 'pag' && !giaSet().has(l.key);
+// per le fatture fa fede la data di fatturazione (scritta nella scheda del cantiere); se manca, la data del lavoro
+const dataFatt = l => S.conti.cantieri[l.key]?.dataFatt || '';
+const dataInc = l => dataFatt(l) || l.data;
 // incassi registrati in Conti (importati o scritti a mano); tassabili = fatture, gli altri (cashback, versamenti) entrano solo sul conto
 const entrateConti = (da, a, tass = true) => S.conti.entrate.filter(e => e.data && e.data >= da && e.data <= a && e.data >= INIZIO() && (e.tassabile !== false) === tass);
 
@@ -90,7 +93,7 @@ function _tutteSpese() {
 const variabili = arr => arr.filter(s => !s.fissoId);
 
 function incassato(da, a) {
-  const L = lavoriTutti().filter(l => lavPag(l) && l.data >= da && l.data <= a);
+  const L = lavoriTutti().filter(l => lavPag(l) && dataInc(l) >= da && dataInc(l) <= a);
   const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && m.data >= da && m.data <= a && m.data >= INIZIO());
   return sum(L, l => l.imp) + sum(E, m => m.importo) + sum(entrateConti(da, a), e => e.importo);
 }
@@ -254,7 +257,7 @@ function tabellaTasse(y) {
   const d1 = INIZIO() > y + '-01-01' && INIZIO().startsWith(y) ? INIZIO() : y + '-01-01', aperti = daysBetween(d1, y + '-12-31') + 1, fr = Math.min(1, aperti / 365);
   const passati = corrente ? Math.max(1, daysBetween(d1, TODAY) + 1) : aperti;
   const proie = corrente && passati > 30 ? ytd / passati * aperti : ytd;
-  const bolli = n => 2 * (lavoriTutti().filter(l => lavPag(l) && l.data.startsWith(y) && (!corrente || n || l.data <= TODAY) && l.imp > 77.47).length + sum(entrateConti(y + '-01-01', corrente && !n ? TODAY : y + '-12-31'), e => n2(e.importo) > 77.47 ? Math.max(1, n2(e.nFatt)) : 0));
+  const bolli = n => 2 * (lavoriTutti().filter(l => lavPag(l) && dataInc(l).startsWith(y) && (!corrente || n || dataInc(l) <= TODAY) && l.imp > 77.47).length + sum(entrateConti(y + '-01-01', corrente && !n ? TODAY : y + '-12-31'), e => n2(e.importo) > 77.47 ? Math.max(1, n2(e.nFatt)) : 0));
   const righe = (inc, prev) => { const t = tasse(inc, fr); return { inps: t.inps, imposta: t.imposta, irpef: 0, camerale: c.camerale, inail: c.inail, bolli: bolli(prev), red: t.red }; };
   const A = righe(ytd, false), B = righe(proie, true);
   const voci = [
@@ -559,7 +562,7 @@ function vistaReport() {
     </tbody></table></section>` : ''}
   ${perCat.length ? `<section class="card"><h3>Spese registrate nel periodo</h3><div class="bars">${perCat.map(([n, v]) => `<div class="bar"><span>${esc(n)}</span><span class="tr"><i style="width:${(v / maxC * 100).toFixed(1)}%"></i></span><span class="num">${eur0(v)}</span></div>`).join('')}</div></section>` : ''}
   <section class="card"><div class="row between"><h3>Cantieri del periodo</h3><span class="small muted">${L.length}</span></div>
-    <div class="list">${L.map(l => { const cc = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${cc.mar < 0 ? 'neg' : 'pos'}">${eur0(cc.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : 'da incassare'}</span></span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div></section>
+    <div class="list">${L.map(l => { const cc = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${cc.mar < 0 ? 'neg' : 'pos'}">${eur0(cc.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : dataFatt(l) ? 'fatturato il ' + breve(dataFatt(l)) : 'da incassare'}</span></span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div></section>
   <section class="card"><h3>Per andare in pari</h3>
     <div class="kpis light"><div class="kpi"><b>${eur0(fg)}</b><span>Costi fissi per giorno lavorato</span></div><div class="kpi"><b>${eur0(fg / Math.max(0.05, 1 - m))}</b><span>Incasso minimo al giorno</span></div></div>
     <div class="small muted">Costi fissi di ${eur0(fissiAnnui())} all'anno divisi per ${n2(c.giorni)} giorni lavorativi, tenendo conto delle tasse. Viaggi, materiale e spese del giorno vanno sopra.</div></section>
@@ -602,7 +605,7 @@ function _contoCantiere(l) {
   const contate = km ? coll.filter(s => s.categoria !== 'carburante') : coll;
   const sp = sum(contate, s => s.importo);
   const fis = gg * fissoGiorno();
-  const tx = l.imp * marginale(incassato(l.data.slice(0, 4) + '-01-01', l.data));
+  const tx = l.imp * marginale(incassato(dataInc(l).slice(0, 4) + '-01-01', dataInc(l)));
   const diretti = viaggio + mat + manTot + sp, costi = diretti + fis + tx;
   const ore = l.ore || gg * 8;
   return { x, gg, trasf, kmLoc, km, viaggi, kmTot, viaggio, matD, matX, mat, senzaPrezzo: matD.filter(m => m.prezzo == null).length, man, manTot, coll, sp, carbFuori: coll.length - contate.length, fis, tx, diretti, costi, mar: l.imp - costi, ore, oreStimate: !l.ore };
@@ -632,7 +635,7 @@ function vistaCantieri() {
   ${D.length ? `<div class="notice in">Da incassare: <b>${eur0(tot(D, 'imp'))}</b> su ${D.length} cantieri. Quando li incassi ti restano circa <b>${eur0(tot(D, 'mar'))}</b>.</div>` : ''}
   ${senzaKm ? `<div class="notice">${senzaKm === 1 ? 'A 1 cantiere mancano' : `A ${senzaKm} cantieri mancano`} i km da casa: aprilo e scrivili una volta, il costo dei viaggi si calcola da solo.</div>` : ''}
   <section class="card"><div class="row between"><h3>Cantieri ${esc(y)}</h3><span class="small muted">tocca per i dettagli</span></div>
-  <div class="list">${L.map(l => { const c = C.get(l.key); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · ${c.gg} ${c.gg > 1 ? 'giorni' : 'giorno'} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : 'da incassare'}</span>${c.mar > 0 ? ` · ${eur0(c.mar / c.ore)}/ora` : ''}${!c.km ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div>
+  <div class="list">${L.map(l => { const c = C.get(l.key); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · ${c.gg} ${c.gg > 1 ? 'giorni' : 'giorno'} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : dataFatt(l) ? 'fatturato il ' + breve(dataFatt(l)) : 'da incassare'}</span>${c.mar > 0 ? ` · ${eur0(c.mar / c.ore)}/ora` : ''}${!c.km ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div>
   <div class="small muted">«Ti resta» è l'importo del lavoro meno viaggi casa-cantiere, materiale tuo, manodopera, spese collegate, la quota dei costi fissi per i giorni lavorati e le tasse. I lavori e gli incassi arrivano dal Diario di Posa.</div></section>`;
 }
 const rigaMat = (m = {}) => `<div class="riga r3"><input name="mNome" placeholder="Materiale" value="${esc(m.nome || '')}" aria-label="Materiale"><input name="mQta" inputmode="decimal" placeholder="Q.tà" value="${m.qta ? esc(String(m.qta).replace('.', ',')) : ''}" aria-label="Quantità"><input name="mPrezzo" inputmode="decimal" placeholder="€ cad." value="${m.prezzo ? esc(n2(m.prezzo).toFixed(2).replace('.', ',')) : ''}" aria-label="Prezzo unitario"><button type="button" class="x" data-act="delRiga" aria-label="Togli">×</button></div>`;
@@ -642,7 +645,7 @@ function apriCantiere(key) {
   const c = contoCantiere(l), ek = euroKm(), suggKm = !c.km ? kmNoti(l) : 0;
   const partenza = S.diario.azienda?.indirizzo || 'Via Ragusa 23, 10137 Torino';
   const righe = [
-    ['Importo del lavoro', l.imp, incassatoL(l) ? 'incassato' : 'ancora da incassare'],
+    ['Importo del lavoro', l.imp, (incassatoL(l) ? 'incassato' : 'ancora da incassare') + (dataFatt(l) ? ` · fattura del ${fmtData(dataFatt(l))}` : '')],
     [c.trasf ? 'Viaggi (trasferta)' : 'Viaggi casa-cantiere', -c.viaggio, c.km ? `${c.viaggi} × andata e ritorno × ${c.km.toLocaleString('it-IT')} km${c.kmLoc ? ` + ${c.gg} × ${c.kmLoc.toLocaleString('it-IT')} km sul posto andata e ritorno` : ''} = ${Math.round(c.kmTot)} km a ${eur(ek)}/km` : 'scrivi i km qui sotto'],
     ['Materiale tuo', -c.mat, c.senzaPrezzo ? (c.senzaPrezzo === 1 ? '1 articolo senza prezzo: scrivilo qui sotto' : `${c.senzaPrezzo} articoli senza prezzo: scrivili qui sotto`) : ''],
     ['Manodopera', -c.manTot, c.man.length ? `${sum(c.man, m => m.ore).toLocaleString('it-IT')} ore` : 'aiutanti o operai pagati per questo lavoro'],
@@ -656,6 +659,9 @@ function apriCantiere(key) {
     <tfoot><tr><td>${incassatoL(l) ? 'Ti è rimasto' : 'Quando incassi ti resta'}</td><td class="num ${c.mar < 0 ? 'neg' : 'pos'}">${eur(c.mar)}</td></tr>
     <tr class="sub"><td>All'ora (${c.ore.toLocaleString('it-IT')} ore${c.oreStimate ? ', stimate a 8 al giorno' : ' dal Diario'})</td><td class="num">${eur(c.mar / c.ore)}</td></tr>
     <tr class="sub"><td>Su ogni 100 € del lavoro</td><td class="num">${l.imp ? eur0(c.mar / l.imp * 100) : '—'}</td></tr></tfoot></table>
+
+    <h3>Fattura</h3>
+    <div class="grid2">${F('Data fattura', inp('dataFatt', dataFatt(l), 'type="date"'))}<div class="small muted">Fa fede questa data: l'incasso entra nei conti e nelle tasse del giorno della fattura. Se la lasci vuota vale la data del lavoro.</div></div>
 
     <h3>Viaggi</h3>
     <div class="small muted">Si parte sempre da ${esc(partenza)}${l.ind ? ' per ' + esc(l.ind) : ''}.</div>
@@ -688,7 +694,7 @@ function apriCantiere(key) {
       const zip = (a, b, cc) => fd.getAll(a).map((v, i) => [String(v).trim(), String(fd.getAll(b)[i] ?? '').trim(), String(fd.getAll(cc)[i] ?? '').trim()]);
       const materiale = zip('mNome', 'mQta', 'mPrezzo').filter(r => r[0] || n2(r[2])).map(([nome, q, p]) => ({ nome, qta: n2(q) || 1, prezzo: n2(p) }));
       const manodopera = zip('pChi', 'pOre', 'pEuro').filter(r => n2(r[1])).map(([chi, o, e]) => ({ chi, ore: n2(o), euroOra: n2(e) }));
-      const d = { ...c.x, trasferta: !!fd.get('trasferta'), kmLoc: n2(num('kmLoc')), km: n2(num('km')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
+      const d = { ...c.x, dataFatt: num('dataFatt'), trasferta: !!fd.get('trasferta'), kmLoc: n2(num('kmLoc')), km: n2(num('km')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
       if (await salva('cantieri', key, d)) { toast('Cantiere aggiornato'); apriCantiere(key); }
       return false;
     });
@@ -816,7 +822,7 @@ function ripartizione(da, a) {
 // e la quota dei costi fissi delle tasse (INPS fissi, camera di commercio, INAIL) maturata dall'incasso prima
 function incassiAnno(y) {
   const da = y + '-01-01' > INIZIO() ? y + '-01-01' : INIZIO(), a = y + '-12-31';
-  const L = lavoriTutti().filter(l => lavPag(l) && l.imp > 0 && l.data >= da && l.data <= a && l.data <= TODAY).map(l => ({ key: l.key, data: l.data, nome: l.nome || 'Senza cliente', descr: l.descr, imp: l.imp }));
+  const L = lavoriTutti().filter(l => lavPag(l) && l.imp > 0 && dataInc(l) >= da && dataInc(l) <= a && dataInc(l) <= TODAY).map(l => ({ key: l.key, data: dataInc(l), nome: l.nome || 'Senza cliente', descr: l.descr, imp: l.imp }));
   const E = S.diario.movimenti.filter(m => m.tipo === 'entrata' && n2(m.importo) > 0 && m.data >= da && m.data <= a && m.data <= TODAY).map(m => ({ key: 'movimenti:' + m.id, data: m.data, nome: m.cliente || m.descrizione || 'Entrata', descr: m.descrizione || '', imp: n2(m.importo) }));
   const C = entrateConti(da, a < TODAY ? a : TODAY).filter(e => n2(e.importo) > 0).map(e => ({ key: 'entrate:' + e.id, data: e.data, nome: e.cliente || 'Incasso', descr: e.rif || '', imp: n2(e.importo), bolli: n2(e.importo) > 77.47 ? Math.max(1, n2(e.nFatt)) : 0 }));
   return [...L, ...E, ...C].sort((x, z) => x.data.localeCompare(z.data) || x.key.localeCompare(z.key));
