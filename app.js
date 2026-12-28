@@ -150,6 +150,7 @@ async function carica() {
     // prima della partenza si apre già sul primo mese dei conti
     if (!UI.partito) { UI.partito = true; const d0 = INIZIO(); if (TODAY < d0) { UI.day = d0; UI.mese = d0.slice(0, 7); UI.anno = d0.slice(0, 4); UI.repRef = d0; } }
     setSync('');
+    setTimeout(() => kmAutomatici(), 1500);
   } catch (e) { console.warn(e); setSync('Non collegato'); toast('Non riesco a leggere i dati. Controlla la connessione.'); }
   render();
 }
@@ -162,6 +163,12 @@ async function salva(kind, id, data) {
   else { const a = S.conti[kind], i = a.findIndex(x => x.id === id); const v = { id, ...data }; if (i >= 0) a[i] = v; else a.push(v); }
   render();
   return id;
+}
+// salvataggio in sottofondo (km automatici): niente avvisi e niente ridisegno a ogni riga
+async function salvaZitto(kind, id, data) {
+  const { error } = await sb.from('conti_records').upsert({ user_id: S.owner, kind, id, data, deleted: false, updated_at: new Date().toISOString() });
+  if (error) { console.warn(error); return null; }
+  S.conti[kind][id] = data; MEMO.clear(); return id;
 }
 async function elimina(kind, id) {
   const { error } = await sb.from('conti_records').update({ deleted: true, updated_at: new Date().toISOString() }).match({ user_id: S.owner, kind, id });
@@ -300,7 +307,7 @@ function ultimiIncassi() {
   const L = lavoriTutti().filter(l => incassatoL(l) && l.imp > 0 && l.data <= TODAY).slice(0, 4);
   if (!L.length) return '';
   return `<section class="card"><div class="row between"><h3>Ultimi incassi: quanto ti è rimasto</h3></div>
-    <div class="list">${L.map(l => { const c = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · incassato ${eur0(l.imp)} · costi e tasse ${eur0(c.costi)}${!c.km ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('')}</div>
+    <div class="list">${L.map(l => { const c = contoCantiere(l); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · incassato ${eur0(l.imp)} · costi e tasse ${eur0(c.costi)}${!c.kmOk ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('')}</div>
     <button class="btn sm" type="button" data-act="tab" data-arg="cantieri">Tutti i cantieri</button></section>`;
 }
 // soldi sul conto: saldo di partenza + incassi − tutto quello che hai pagato (materiale compreso, quando lo compri)
@@ -588,12 +595,67 @@ function kmNoti(l) {
   const o = (ind && altri.find(o => normNome(o.ind) === ind)) || (nome && altri.find(o => normNome(o.nome) === nome));
   return o ? n2(S.conti.cantieri[o.key].km) : 0;
 }
+// i km valgono se calcolati in automatico, scritti a mano (anche 0) o se il mezzo non è tuo
+const kmOkX = x => !!(x.noleggio || x.kmAuto || x.kmScritto || n2(x.km) > 0);
+const PARTENZA0 = 'Via Ragusa 23, 10137 Torino';
+const partenza = () => S.diario.azienda?.indirizzo || PARTENZA0;
+/* ---------- km automatici: indirizzo del cantiere → percorso in auto da casa (OpenStreetMap) ---------- */
+const geoCache = new Map();
+let ultimaGeo = 0, kmInCorso = false;
+// ricerca dell'indirizzo su Photon (dati OpenStreetMap); vale solo se il comune trovato è scritto nell'indirizzo
+async function geo(ind, comune = true) {
+  const k = normNome(ind) + '|' + comune; if (geoCache.has(k)) return geoCache.get(k);
+  const att = 1100 - (Date.now() - ultimaGeo); if (att > 0) await new Promise(r => setTimeout(r, att));
+  ultimaGeo = Date.now();
+  const r = await fetch('https://photon.komoot.io/api/?limit=5&bbox=6.6,36.6,18.6,47.1&q=' + encodeURIComponent(ind)).then(x => x.ok ? x.json() : null).catch(() => null);
+  if (r == null) throw new Error('rete');
+  const q = ' ' + normNome(ind).replace(/[^a-zà-ù0-9]+/g, ' ') + ' ';
+  const dentro = t => t && q.includes(' ' + normNome(t).replace(/[^a-zà-ù0-9]+/g, ' ').trim() + ' ');
+  const f = (r.features || []).find(f => f.properties?.countrycode === 'IT' && (!comune || dentro(f.properties.city) || dentro(f.properties.name) || dentro(f.properties.postcode)));
+  const v = f ? { lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] } : null; geoCache.set(k, v); return v;
+}
+// toglie dall'indirizzo quello che la mappa non capisce (piano, scala, interno, provincia tra parentesi)
+const pulisciInd = ind => String(ind).replace(/\([^)]*\)/g, ' ').replace(/\b\d+\s*[°º]?\s*piano\b.*$/i, ' ').replace(/\b(piano|scala|int\.?|interno|c\/o|presso)\b.*$/i, ' ').replace(/\s+/g, ' ').replace(/[ ,]+$/, '').trim();
+async function kmStrada(ind) {
+  const a = await geo(partenza()) || { lat: 45.0428837, lon: 7.630316 }; if (!a) return null;
+  const p = pulisciInd(ind);
+  let b = await geo(p);
+  // senza numero civico, se con il numero non la trova
+  if (!b) { const s = p.replace(/(,?\s*)\d+[a-z]?(\/[a-z0-9]+)?\b(?!\d{3})/i, '$1').replace(/,\s*,/g, ',').replace(/\s+/g, ' ').trim(); if (s !== p) b = await geo(s); }
+  // senza comune scritto: si cerca a Torino
+  if (!b && !/[a-z]{3,}\s*$/i.test(p.replace(/^.*\d+[a-z]?\b/i, ''))) b = await geo(p + ', Torino');
+  // ultima prova: il paese (dopo il numero civico); i km sono fino al centro, quindi circa
+  let circa = false;
+  if (!b) { const paese = p.split(/\d+[a-z]?(\/[a-z0-9]+)?\b/i).pop().replace(/^[\s,]+/, '').trim(); if (paese.length > 2 && paese !== p) { b = await geo(paese); circa = !!b; } }
+  if (!b) return null;
+  const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lon},${a.lat};${b.lon},${b.lat}?overview=false`).then(x => x.ok ? x.json() : null).catch(() => null);
+  const m = r?.routes?.[0]?.distance; return m ? { km: Math.round(m / 100) / 10, circa } : null;
+}
+// calcola i km che mancano, un cantiere alla volta; quelli scritti a mano o col mezzo non tuo non si toccano
+async function kmAutomatici(soloKey) {
+  if (kmInCorso) return; kmInCorso = true;
+  try {
+    const L = lavoriTutti().filter(l => (!soloKey || l.key === soloKey) && l.ind.trim().length > 4 && l.data <= addDays(TODAY, 30));
+    for (const l of L) {
+      const x = S.conti.cantieri[l.key] || {};
+      if (!soloKey && (kmOkX(x) || x.kmNonTrovato === 'v4:' + l.ind)) continue;
+      // stesso indirizzo già con i km (scritti o calcolati): si riusano senza cercare
+      const ind = normNome(pulisciInd(l.ind));
+      const gemello = !soloKey && lavoriTutti().find(o => o.key !== l.key && normNome(pulisciInd(o.ind)) === ind && n2(S.conti.cantieri[o.key]?.km) > 0 && !S.conti.cantieri[o.key]?.noleggio);
+      const r = gemello ? { km: n2(S.conti.cantieri[gemello.key].km), circa: !!S.conti.cantieri[gemello.key].kmCirca } : await kmStrada(l.ind);
+      const d = { ...(S.conti.cantieri[l.key] || {}) };
+      if (r == null) { d.kmNonTrovato = 'v4:' + l.ind; } else { d.km = r.km; d.kmCirca = r.circa; d.kmAuto = true; d.kmScritto = false; delete d.kmNonTrovato; }
+      await salvaZitto('cantieri', l.key, d);
+    }
+  } catch (e) { console.warn('km automatici', e); }
+  kmInCorso = false; render();
+}
 const contoCantiere = l => memo('cc:' + l.key, () => _contoCantiere(l));
 function _contoCantiere(l) {
   const x = S.conti.cantieri[l.key] || {}, gg = giorniDi(l), P = prezziMateriale();
   // di solito si parte ogni giorno da casa; in trasferta fuori regione si va e si torna una volta e si gira dall'alloggio
-  const trasf = !!x.trasferta, kmLoc = trasf ? n2(x.kmLoc) : 0;
-  const km = n2(x.km), viaggi = x.viaggi === '' || x.viaggi == null ? (trasf ? 1 : gg) : n2(x.viaggi);
+  const nol = !!x.noleggio, trasf = !nol && !!x.trasferta, kmLoc = trasf ? n2(x.kmLoc) : 0;
+  const km = nol ? 0 : n2(x.km), kmOk = kmOkX(x), viaggi = x.viaggi === '' || x.viaggi == null ? (trasf ? 1 : gg) : n2(x.viaggi);
   const kmTot = km * 2 * viaggi + kmLoc * 2 * gg, viaggio = kmTot * euroKm();
   const matD = l.mat.filter(m => m && m.nome).map(m => { const k = normNome(m.nome), pr = x.prezzi && x.prezzi[k] != null ? x.prezzi[k] : P.get(k); return { nome: m.nome, k, qta: n2(m.qta) || 1, prezzo: pr == null ? null : n2(pr) }; });
   const matX = (x.materiale || []).map(m => ({ nome: m.nome || '', qta: n2(m.qta) || 1, prezzo: n2(m.prezzo) }));
@@ -608,7 +670,7 @@ function _contoCantiere(l) {
   const tx = l.imp * marginale(incassato(dataInc(l).slice(0, 4) + '-01-01', dataInc(l)));
   const diretti = viaggio + mat + manTot + sp, costi = diretti + fis + tx;
   const ore = l.ore || gg * 8;
-  return { x, gg, trasf, kmLoc, km, viaggi, kmTot, viaggio, matD, matX, mat, senzaPrezzo: matD.filter(m => m.prezzo == null).length, man, manTot, coll, sp, carbFuori: coll.length - contate.length, fis, tx, diretti, costi, mar: l.imp - costi, ore, oreStimate: !l.ore };
+  return { x, gg, nol, kmOk, trasf, kmLoc, km, viaggi, kmTot, viaggio, matD, matX, mat, senzaPrezzo: matD.filter(m => m.prezzo == null).length, man, manTot, coll, sp, carbFuori: coll.length - contate.length, fis, tx, diretti, costi, mar: l.imp - costi, ore, oreStimate: !l.ore };
 }
 const incassatoL = l => l.amm === 'pag';
 function vistaCantieri() {
@@ -618,7 +680,7 @@ function vistaCantieri() {
   const C = new Map(T.map(l => [l.key, contoCantiere(l)]));
   const P = T.filter(incassatoL), D = T.filter(l => !incassatoL(l));
   const tot = (A, k) => sum(A, l => k === 'imp' ? l.imp : C.get(l.key)[k]);
-  const senzaKm = T.filter(l => !C.get(l.key).km).length;
+  const senzaKm = T.filter(l => !C.get(l.key).kmOk).length;
   return `
   ${seg('cantF', f, [['tutti', 'Tutti'], ['pag', 'Incassati'], ['da', 'Da incassare']])}
   ${nav('anno', y)}
@@ -633,20 +695,20 @@ function vistaCantieri() {
     </div>
   </div>
   ${D.length ? `<div class="notice in">Da incassare: <b>${eur0(tot(D, 'imp'))}</b> su ${D.length} cantieri. Quando li incassi ti restano circa <b>${eur0(tot(D, 'mar'))}</b>.</div>` : ''}
-  ${senzaKm ? `<div class="notice">${senzaKm === 1 ? 'A 1 cantiere mancano' : `A ${senzaKm} cantieri mancano`} i km da casa: aprilo e scrivili una volta, il costo dei viaggi si calcola da solo.</div>` : ''}
+  ${senzaKm ? `<div class="notice">${senzaKm === 1 ? 'A 1 cantiere mancano' : `A ${senzaKm} cantieri mancano`} i km da casa: li calcolo da solo dall'indirizzo del Diario; se manca l'indirizzo o non lo trovo, aprilo e scrivili tu.${kmInCorso ? ' <b>Sto calcolando i km…</b>' : ''}</div>` : ''}
   <section class="card"><div class="row between"><h3>Cantieri ${esc(y)}</h3><span class="small muted">tocca per i dettagli</span></div>
-  <div class="list">${L.map(l => { const c = C.get(l.key); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · ${c.gg} ${c.gg > 1 ? 'giorni' : 'giorno'} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : dataFatt(l) ? 'fatturato il ' + breve(dataFatt(l)) : 'da incassare'}</span>${c.mar > 0 ? ` · ${eur0(c.mar / c.ore)}/ora` : ''}${!c.km ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div>
+  <div class="list">${L.map(l => { const c = C.get(l.key); return `<button class="item" type="button" data-act="cantiere" data-arg="${esc(l.key)}"><span class="t">${esc(l.nome || 'Senza cliente')}</span><span class="v ${c.mar < 0 ? 'neg' : 'pos'}">${eur0(c.mar)}</span><span class="s">${breve(l.data)} · ${eur0(l.imp)} · ${c.gg} ${c.gg > 1 ? 'giorni' : 'giorno'} · <span class="chip ${incassatoL(l) ? 'ok' : 'warn'}">${incassatoL(l) ? 'incassato' : dataFatt(l) ? 'fatturato il ' + breve(dataFatt(l)) : 'da incassare'}</span>${c.mar > 0 ? ` · ${eur0(c.mar / c.ore)}/ora` : ''}${!c.kmOk ? ' · <b class="neg">km?</b>' : ''}</span></button>`; }).join('') || '<div class="small muted">Nessun cantiere in questo periodo.</div>'}</div>
   <div class="small muted">«Ti resta» è l'importo del lavoro meno viaggi casa-cantiere, materiale tuo, manodopera, spese collegate, la quota dei costi fissi per i giorni lavorati e le tasse. I lavori e gli incassi arrivano dal Diario di Posa.</div></section>`;
 }
 const rigaMat = (m = {}) => `<div class="riga r3"><input name="mNome" placeholder="Materiale" value="${esc(m.nome || '')}" aria-label="Materiale"><input name="mQta" inputmode="decimal" placeholder="Q.tà" value="${m.qta ? esc(String(m.qta).replace('.', ',')) : ''}" aria-label="Quantità"><input name="mPrezzo" inputmode="decimal" placeholder="€ cad." value="${m.prezzo ? esc(n2(m.prezzo).toFixed(2).replace('.', ',')) : ''}" aria-label="Prezzo unitario"><button type="button" class="x" data-act="delRiga" aria-label="Togli">×</button></div>`;
 const rigaMan = (m = {}) => `<div class="riga r3"><input name="pChi" placeholder="Chi (es. aiutante)" value="${esc(m.chi || '')}" aria-label="Chi"><input name="pOre" inputmode="decimal" placeholder="Ore" value="${m.ore ? esc(String(m.ore).replace('.', ',')) : ''}" aria-label="Ore"><input name="pEuro" inputmode="decimal" placeholder="€/ora" value="${esc(String(m.euroOra ?? CFG().costoOra).replace('.', ','))}" aria-label="Euro all'ora"><button type="button" class="x" data-act="delRiga" aria-label="Togli">×</button></div>`;
 function apriCantiere(key) {
   const l = lavoroDi(key); if (!l) return;
-  const c = contoCantiere(l), ek = euroKm(), suggKm = !c.km ? kmNoti(l) : 0;
+  const c = contoCantiere(l), ek = euroKm(), suggKm = !c.kmOk ? kmNoti(l) : 0;
   const partenza = S.diario.azienda?.indirizzo || 'Via Ragusa 23, 10137 Torino';
   const righe = [
     ['Importo del lavoro', l.imp, (incassatoL(l) ? 'incassato' : 'ancora da incassare') + (dataFatt(l) ? ` · fattura del ${fmtData(dataFatt(l))}` : '')],
-    [c.trasf ? 'Viaggi (trasferta)' : 'Viaggi casa-cantiere', -c.viaggio, c.km ? `${c.viaggi} × andata e ritorno × ${c.km.toLocaleString('it-IT')} km${c.kmLoc ? ` + ${c.gg} × ${c.kmLoc.toLocaleString('it-IT')} km sul posto andata e ritorno` : ''} = ${Math.round(c.kmTot)} km a ${eur(ek)}/km` : 'scrivi i km qui sotto'],
+    [c.trasf ? 'Viaggi (trasferta)' : 'Viaggi casa-cantiere', -c.viaggio, c.nol ? 'mezzo non tuo: nessun costo di viaggio' : c.km ? `${c.viaggi} × andata e ritorno × ${c.km.toLocaleString('it-IT')} km${c.kmLoc ? ` + ${c.gg} × ${c.kmLoc.toLocaleString('it-IT')} km sul posto andata e ritorno` : ''} = ${Math.round(c.kmTot)} km a ${eur(ek)}/km` : 'scrivi i km qui sotto'],
     ['Materiale tuo', -c.mat, c.senzaPrezzo ? (c.senzaPrezzo === 1 ? '1 articolo senza prezzo: scrivilo qui sotto' : `${c.senzaPrezzo} articoli senza prezzo: scrivili qui sotto`) : ''],
     ['Manodopera', -c.manTot, c.man.length ? `${sum(c.man, m => m.ore).toLocaleString('it-IT')} ore` : 'aiutanti o operai pagati per questo lavoro'],
     ['Spese collegate', -c.sp, c.carbFuori ? (c.carbFuori === 1 ? 'il carburante collegato è già contato nei viaggi' : `${c.carbFuori} scontrini di carburante già contati nei viaggi`) : ''],
@@ -666,8 +728,11 @@ function apriCantiere(key) {
     <h3>Viaggi</h3>
     <div class="small muted">Si parte sempre da ${esc(partenza)}${l.ind ? ' per ' + esc(l.ind) : ''}.</div>
     ${l.ind ? `<a class="btn sm" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=${encodeURIComponent(partenza)}&destination=${encodeURIComponent(l.ind)}">Vedi percorso e km su Maps</a>` : ''}
+    <label class="check"><input type="checkbox" name="noleggio"${c.nol ? ' checked' : ''}> Mezzo non mio (noleggio, del cliente…): niente costi di viaggio</label>
+    <div class="small muted">${c.nol ? 'Km a 0: il furgone e il carburante non sono tuoi.' : c.x.kmAuto ? (c.x.kmCirca ? '<b>Km circa</b>: la via non è sulla mappa, li ho calcolati fino al centro del paese. Se non tornano, scrivili tu e restano quelli.' : 'Km calcolati in automatico col percorso in auto più breve (OpenStreetMap). Se non tornano, scrivili tu e restano quelli.') : c.x.kmScritto || n2(c.x.km) > 0 ? 'Km scritti da te: restano questi.' : c.x.kmNonTrovato ? '<b class="neg">Non ho trovato l\'indirizzo sulla mappa</b>: scrivi i km a mano o correggi l\'indirizzo nel Diario.' : l.ind ? 'I km li calcolo da solo dall\'indirizzo del Diario.' : 'Nel Diario manca l\'indirizzo: scrivi i km a mano.'}</div>
+    ${l.ind ? `<button class="btn sm" type="button" data-act="kmRicalcola" data-arg="${esc(key)}">Ricalcola km dall'indirizzo</button>` : ''}
     <label class="check trasf"><input type="checkbox" name="trasferta"${c.trasf ? ' checked' : ''}> Trasferta fuori regione: vai e torni una volta e dormi fuori</label>
-    <div class="grid2">${F(`Km da ${esc(partenza.split(',')[0])} (solo andata)`, inp('km', c.km ? String(c.km).replace('.', ',') : suggKm ? String(suggKm).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 18"'))}${F('Viaggi andata e ritorno', inp('viaggi', c.x.viaggi === '' || c.x.viaggi == null ? '' : c.x.viaggi, `inputmode="numeric" placeholder="${c.trasf ? '1' : c.gg + ' (uno al giorno)'}"`))}</div>
+    <div class="grid2">${F(`Km da ${esc(partenza.split(',')[0])} (solo andata)`, inp('km', c.kmOk && !c.nol && (c.x.kmScritto || c.km) ? String(c.km).replace('.', ',') : suggKm ? String(suggKm).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 18"'))}${F('Viaggi andata e ritorno', inp('viaggi', c.x.viaggi === '' || c.x.viaggi == null ? '' : c.x.viaggi, `inputmode="numeric" placeholder="${c.trasf ? '1' : c.gg + ' (uno al giorno)'}"`))}</div>
     <div class="kmloc">${F('Km sul posto, dall\'alloggio al cantiere (solo andata)', inp('kmLoc', c.x.kmLoc ? String(c.x.kmLoc).replace('.', ',') : '', 'inputmode="decimal" placeholder="es. 5"'))}<div class="small muted">Contati una volta al giorno lavorato. Albergo e pasti mettili come spese collegate al cantiere.</div></div>
     ${suggKm ? '<div class="small muted">Km presi da un altro cantiere allo stesso indirizzo o dello stesso cliente: premi Salva per tenerli.</div>' : ''}
     <div class="small muted">${eur(ek)} al km: ${String(CFG().consumo).replace('.', ',')} l/100 km a ${eur(CFG().gasolio)} al litro${n2(CFG().usuraKm) ? ` + ${eur(CFG().usuraKm)} di usura` : ''}. Si cambia nelle impostazioni.</div>
@@ -694,7 +759,9 @@ function apriCantiere(key) {
       const zip = (a, b, cc) => fd.getAll(a).map((v, i) => [String(v).trim(), String(fd.getAll(b)[i] ?? '').trim(), String(fd.getAll(cc)[i] ?? '').trim()]);
       const materiale = zip('mNome', 'mQta', 'mPrezzo').filter(r => r[0] || n2(r[2])).map(([nome, q, p]) => ({ nome, qta: n2(q) || 1, prezzo: n2(p) }));
       const manodopera = zip('pChi', 'pOre', 'pEuro').filter(r => n2(r[1])).map(([chi, o, e]) => ({ chi, ore: n2(o), euroOra: n2(e) }));
-      const d = { ...c.x, dataFatt: num('dataFatt'), trasferta: !!fd.get('trasferta'), kmLoc: n2(num('kmLoc')), km: n2(num('km')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
+      const kmV = num('km'), stesso = c.x.kmAuto && kmV !== '' && Math.abs(n2(kmV) - n2(c.x.km)) < 0.05;
+      const kmD = kmV === '' ? { km: '', kmAuto: false, kmScritto: false } : stesso ? { km: n2(c.x.km), kmAuto: true, kmScritto: false } : { km: n2(kmV), kmAuto: false, kmScritto: true };
+      const d = { ...c.x, ...kmD, noleggio: !!fd.get('noleggio'), dataFatt: num('dataFatt'), trasferta: !!fd.get('trasferta'), kmLoc: n2(num('kmLoc')), viaggi: num('viaggi') === '' ? '' : n2(num('viaggi')), prezzi, materiale, manodopera };
       if (await salva('cantieri', key, d)) { toast('Cantiere aggiornato'); apriCantiere(key); }
       return false;
     });
@@ -1009,6 +1076,7 @@ document.addEventListener('click', async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const { act, arg, id } = b.dataset;
   switch (act) {
+    case 'kmRicalcola': { toast('Calcolo i km…'); closeSheet(); await kmAutomatici(arg); const x = S.conti.cantieri[arg] || {}; toast(x.kmAuto ? `${String(x.km).replace('.', ',')} km da ${partenza().split(',')[0]}` : 'Indirizzo non trovato sulla mappa'); apriCantiere(arg); break; }
     case 'tab': UI.tab = arg; location.hash = arg; scrollTo(0, 0); render(); break;
     case 'mese': UI.mese = shiftMonth(UI.mese, +arg); UI.anno = UI.mese.slice(0, 4); if (UI.tab === 'calendario') UI.day = TODAY.startsWith(UI.mese) ? TODAY : UI.mese + '-01'; render(); break;
     case 'calDay': UI.day = arg; if (!arg.startsWith(UI.mese)) { UI.mese = arg.slice(0, 7); UI.anno = arg.slice(0, 4); } render(); $('#giorno')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); break;
